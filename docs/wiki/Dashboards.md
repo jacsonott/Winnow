@@ -104,6 +104,12 @@ number has to be current the moment the board appears, such as a watchlist
 or tag count. The editor shows how long the widget took on its last run,
 and the preview's **ran in** how long the draft takes, to help you decide.
 
+Widgets run three at a time, counting every Winnow window, and the rest
+wait their turn. On a large case a board that runs everything fills in a
+few cards at a time, and the table, tagging and pages opened in their own
+windows keep answering meanwhile instead of waiting for the whole board.
+Opening another board stops the old one's waiting widgets from running.
+
 ## Adding widgets
 
 ### The widget editor
@@ -324,8 +330,10 @@ Some plugins offer a board of their own, listed in the same place with only
 its board in a case; it is copied in only when you add it. If the case
 already has a board of that name that you built or edited, you are asked
 first (**Replace it** / **Keep mine**); adding it again over its own untouched
-copy just refreshes it. The bundled **esxi_logs** plugin offers
-**ESXi / Linux host overview** this way (see [Plugins](Plugins.md#esxi_logs)).
+copy just refreshes it. Two bundled plugins offer one this way:
+**esxi_logs** offers **ESXi / Linux host overview** (see
+[Plugins](Plugins.md#esxi_logs)) and **systemd_journal** offers **Linux
+journal overview** (see [Plugins](Plugins.md#systemd_journal)).
 
 ## Profiles
 

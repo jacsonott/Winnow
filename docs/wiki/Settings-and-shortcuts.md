@@ -31,7 +31,7 @@ open Winnow in another browser, another browser profile, or on another port
 | --- | --- |
 | This browser, and copied to the machine for any new browser or port to start from | Skin, theme, accent color, row density, launch animation, Pages as a dropdown, Open new tables when an import finishes, Keep the timeframe applied when switching tables |
 | This browser only (per browser profile and address) | Keyboard shortcuts, striped rows, autofit width limit, always-on filter row |
-| This machine (the `workspace/` folder) | Remote session mode, the default timestamp format, default tags for new cases, saved filters, plugins, profiles, the Windows hidden-start option |
+| This machine (the `workspace/` folder) | Remote session mode, the default timestamp format, parsing formats, default tags for new cases, saved filters, plugins, profiles, the Windows hidden-start option |
 | Your user account on this machine | File associations, environment variables |
 
 ## Appearance
@@ -211,8 +211,8 @@ once, with all its keys.
 | Search all tables | `s` |
 | Open/close the detail pane | `d` |
 | Drop all grouping, restore column order | `x` |
-| Save this column order/visibility as the default for this header set | `L` |
-| Apply the default saved for this header set to this table's column order/visibility | none |
+| Save this table's layout as the default for tables with these columns | `L` |
+| Copy the default layout for these columns onto this table | none |
 | Toggle the timeframe filter on/off | `r` |
 | Open the timeframe filter (set column/range) | `R` |
 | Show/hide the histogram of when the rows in this view happened | `h` |
@@ -310,6 +310,9 @@ More on reading the Timeline is in [Timeline, Search all and the Watchlist](Time
 | `↑` / `↓` | Move through a menu's items. From outside the menu, step in at the first or last. |
 | `→` / `←` | Open a submenu, or close it again. |
 | `Esc` | Close the menu, keeping whatever was selected underneath it. |
+| Typing | In a button menu with more than five items: narrow it to the items that match. `Enter` picks the first one left. |
+| `Alt+↓`, `F4`, `Space` or any letter | On a drop-down list with more than five choices: open it with its search box. A letter starts the search with that letter. |
+| `↑` / `↓`, `PgUp` / `PgDn`, `Enter`, `Esc` | In a drop-down list's search: move, take the highlighted choice, close it without changing anything. |
 | Menu key, `Shift+F10` | On a focused tab or sidebar table: open its menu. |
 | `Enter` | In a dialog's name or value box: its main button (**OK**, **Create**, **Save**…). |
 | `↑` / `↓`, `Home` / `End` | In Settings' section list: show the next or previous section, or the first or last. |
@@ -328,6 +331,33 @@ More on reading the Timeline is in [Timeline, Search all and the Watchlist](Time
 | Right-click a tab | Close it, rename it, merge it or remove it, or **Columns…** for the table menu. |
 | Right-click a page tab | Open that page in its own window beside this one, or close it. See [Opening a page in its own window](Working-with-tables.md#opening-a-page-in-its-own-window). |
 | Right-click a tag chip | Filter to that tag, or exclude the rows carrying it. |
+
+### Searching a drop-down list
+
+Every drop-down list with more than five choices opens with a search box
+at its top instead of the plain list: the **Parse column** and **Format**
+lists in [Add derived column](Derived-columns.md#the-add-derived-column-dialog),
+the column and table lists in the Filter builder, the timeframe, the
+dashboard widget editor, Settings and every other dialog, and the ones
+plugins add. Lists of five or fewer stay as they were.
+
+- Type any part of a choice to narrow the list. Every word has to appear,
+  in any order, so `logon type` finds `LogonType`. Matches are
+  highlighted, and the list keeps its own order and its group headings.
+- The highlight starts on the current choice, and moves to the top match
+  as you type. `↑` and `↓` move it, `PgUp` and `PgDn` move it ten at a
+  time, and `Enter` or a click takes it.
+- `Esc` closes the list and changes nothing. `Tab` closes it and moves on.
+  Clicking the list's box again closes it too.
+- With the list's box focused, `Alt+↓`, `F4` or `Space` opens it, and
+  typing a letter opens it with the search already started.
+
+Button menus that drop down, such as **Filters ▾**, **Pages ▾** and a
+row's **⋯**, work the same way once they hold more than five items: a
+**Search…** box at the top, with the cursor in it. `↓` steps from the box
+into the items, and `Esc` closes the menu and puts you back on its
+button. Right-click menus have no search box, so the tag keys still work
+while one is open.
 
 ### Tag keys
 
@@ -372,15 +402,56 @@ timeframe dialog.
 
 ## Timestamps
 
+The section has two parts: **Display format**, how datetime columns are
+shown, and **Parsing formats**, your own layouts for reading timestamps
+that no built-in format reads.
+
+### Display format
+
 **Every case on this machine** sets how datetime columns are displayed by
 default. The choices are **As stored**, `YYYY-MM-DD HH:MM:SS` (the default),
 `YYYY-MM-DD HH:MM:SS.mmm`, `YYYY-MM-DD HH:MM:SS.ffffff`, `YYYY-MM-DD`,
-`HH:MM:SS`, `MM/DD/YYYY HH:MM:SS` and `MM/DD/YYYY`.
+`HH:MM:SS`, `MM/DD/YYYY HH:MM:SS`, `MM/DD/YYYY` and `DD-MM-YYYY HH:MM:SS`.
 
 This is display only: the stored and exported value is always the text the
 file came with. A format picked on one column (right-click its header) beats
-the case's setting, which beats this one. A case sets its own under
+the case's setting, which beats this one. Under `YYYY-MM-DD HH:MM:SS`, a
+column Winnow converted from a number (**Parse a timestamp**, or a Chrome
+time converted as a SQLite table imports) also shows the fraction of a
+second its values carry, to the millisecond or the microsecond; see
+[Derived columns](Derived-columns.md#timestamps). Plugin tabs and panels, such as the
+Pivot and First/Last, show timestamps in the case's setting too. A case sets its own under
 **Case ▾ → Case settings… → Timestamps**.
+
+### Parsing formats
+
+Your own timestamp layouts, such as `dd.MM.yyyy HH:mm:ss,fff` for a
+firewall that writes `14.03.2026 13:22:01,482`. Each one is listed under
+**Format** in the Add derived column dialog, in **Your formats** after the
+built-in formats, and Winnow tries them when it suggests a format for a
+column, including in the notice after an import. How to write a pattern is
+in [Custom patterns](Derived-columns.md#custom-patterns).
+
+Each saved format shows its name, its pattern and a value it reads, written
+for 14 March 2026 at 13:22:01 so you can see which number is the day and
+which the month. **Edit** and **Delete** change or remove it; deleting one
+leaves the columns already made with it as they are, because a column keeps
+its own copy of the pattern.
+
+**Add a format…** opens the editor:
+
+1. **Name**: how it reads in the Format list. Two formats can't share a
+   name, in any capitalization.
+2. **Pattern**: the layout. The line under it says what it reads, or what
+   is wrong with it.
+3. **Try it on**: paste a value from the evidence to see what it becomes,
+   or *can't parse*.
+4. **Save format**.
+
+A key to the pattern letters sits under the editor. You can also save a
+pattern straight from the Add derived column dialog with **Save as a
+format…**. Parsing formats are kept on this machine, in
+`workspace/timestamp_formats.json`, for every case.
 
 ## Default tags for new cases
 

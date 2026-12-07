@@ -86,6 +86,16 @@ see [docs/notes/README.md](README.md) for the whole set.
   report was client-side: the add dialog opened from the Table dialog
   started on the first column whatever it was, and now starts on the
   first that looks like a timestamp (`defaultParseColumn` in derived.js).
+- **A stamp a reader kept "as logged" is not a hint.** A secure log,
+  esxi_logs and IIS NCSA all write the datetime they made of a line's
+  stamp AND the stamp exactly as written, as `Timestamp (as logged)`.
+  The raw one is text, and a year-less syslog stamp detects as BSD
+  syslog, so every such import ended on "looks like BSD syslog · Add
+  datetime column": an offer of a second Timestamp, dated by the derived
+  op's own year rule rather than the one the reader recorded.
+  `detect_source_suggestions` skips a column whose name ends
+  `(as logged)` when the table already has a datetime column; without
+  one beside it, it is still offered. tests/test_secure_log.py.
 
 - **The add dialog is a fixed frame; its content never sizes it**
   (`openDerivedColumnModal`, `.side-panes`). It was a column of rows
@@ -249,10 +259,10 @@ see [docs/notes/README.md](README.md) for the whole set.
     used to group by every column, so a table with a derived column sat
     in a group of its own and the dialog said no two tables matched for
     a merge the server accepts. Each member has its own `drv_` table and
-    its own definitions; a merge exposes a derived column only where
-    every member has one of that name (`_merge_columns`), since a UNION
-    ALL across mismatched sets would need per-member NULL padding
-    nothing does yet. Editing one is its own entry below.
+    its own definitions; a merge exposes a derived column by its column
+    mode, as it does a file column (`_merge_columns`): under 'all' any
+    member's, under 'shared' only one every member has. Editing one, and
+    the column some members lack, are their own entries below.
   - **An op that reads several columns declares them as params and the
     store asks `timeparse.op_inputs(op_id, input_column, params)`** for
     the full ordered list — never `params["other_column"]` by name. The
@@ -441,6 +451,37 @@ see [docs/notes/README.md](README.md) for the whole set.
     `_TS_MONTH_RE`, and tsformat.js's `TS_MONTH_RE` mirrors both by hand.
     The suffix isn't checked against the number — "21th" is still the
     21st, and refusing it would turn a typo into a missing timestamp.
+    What may stand between the date and the time is shared too:
+    `timeparse.DATE_TIME_SEP` (a T in either case, any whitespace, a
+    comma or "@", or "-" or "at" followed by a space) in store.py's three
+    `_TS_*_RE` and `parse_datetime_lenient`, mirrored by hand in
+    tsformat.js, and the hour may be one digit in all of them. `DATE_RE`
+    types a column datetime on its date alone, so a separator the readers
+    missed read every value as midnight: shown at 00:00:00 in every format
+    but As stored, and filtered, bucketed and placed on the Timeline as
+    midnight. The space after "-" is what keeps "2026-06-23 -05:00" a
+    date and a UTC offset rather than a time. The derived-column parse
+    ops (`_US_RE`, `_DD_MMM_RE`) keep their narrower separators: a value
+    they miss is NULL and counted as unparsed, never a silent midnight.
+    `tests/test_timestamp_separators.py`,
+    `tests/ui/test_timestamp_time_of_day.py`.
+    The day-first dashed shape, dd-mm-yyyy, is shared the same way:
+    `timeparse.DMY_DATE` builds `_DMY_RE` (the `dmy_datetime` op and
+    `parse_datetime_lenient`) and store.py's `DATE_RE`/`_TS_DMY_RE`, and
+    tsformat.js's `TS_DMY_RE` mirrors it. Dashes read day first and
+    slashes month first, so no value is read by two shapes. The day
+    (1–31) and month (1–12) ranges live in the pattern, not in a check
+    after the match. That is what keeps a month-first column written with
+    dashes ("12-25-2026") from being typed day-first at import: most of
+    its values have 13–31 in the month slot, short of `DATE_RE`'s 80%.
+    TS_NORMALIZE still doesn't check the calendar ("31-04-2026" becomes
+    2026-04-31, as "4/31/2026" does); the derived op does, through
+    `datetime()`. The op reads `DATE_TIME_SEP` between date and time,
+    unlike `_US_RE`, but still requires the time, so a value without one
+    is NULL and counted, never a silent midnight. Its display twin is the
+    `dmy` format (DD-MM-YYYY HH:MM:SS), which must be in both tsformat.js's
+    `TS_FORMATS` and `workspace.AppSettings.TS_FORMATS`.
+    `tests/test_timestamp_dmy.py`, `tests/ui/test_timestamp_dmy_ui.py`.
     Unparseable input is NULL, not `''`: it drops out of
     comparisons and the timeframe filter instead of pretending to be data,
     and the count of non-empty inputs that produced NULL is surfaced per
@@ -506,6 +547,124 @@ see [docs/notes/README.md](README.md) for the whole set.
   status (`_DERIVED_STATUS_RANK` — building, error, partial, ready) and
   the failures SUMMED, because the "Show N unparsed rows" filter it
   offers matches rows in every member; it used to count the first.
+- **A derive on a merge reads the MERGE's columns; a member that lacks
+  one reads it as empty** (`_check_merge_derive_inputs`,
+  `_merge_derive_absent`, `_input_ref`). It used to refuse any input a
+  member lacked ("Member table 'evtx' has no column 'Created0x10'"), in
+  create, the batch and every preview. That made the obvious use of
+  coalesce on a mismatched merge impossible: EvtxECmd's TimeCreated on
+  one table and MFTECmd's Created0x10 on the other are each on one table
+  only, which is the whole reason to coalesce them. Now every member
+  still gets a definition naming the same inputs (one op, one set of
+  params, so re-derive, rename and remove on the merge work unchanged),
+  `_define_derived_column(s)` accepts the ones in `absent` as missing,
+  and everything that reads a definition's inputs — the backfill's
+  SELECT, `_had_input_sql` (the failure count), the merge preview — goes
+  through `_input_ref`, which is `NULL` for a column the table lacks.
+  That is the same NULL `_member_projection` shows for the member's
+  rows, so the member's column holds what the merge would compute for
+  them. A member with none of the inputs gets an all-empty column with no
+  failures, and its 'empty' type says nothing to the merge's typing.
+  What is still refused: a column the merge doesn't have, and the
+  merge's "From table" label (no member holds it, so the column would be
+  empty everywhere) for any op but one that reads it as the table's
+  name — next entry.
+  Four places had to learn about it. **Re-derive** never checked inputs,
+  because the backfill's "no such column" did; with missing inputs read
+  as empty that would be a silently empty column, so
+  `_check_rederive_inputs` refuses a name that is not the table's, not
+  the merge's (on a merge re-derive) and not already in the definition.
+  **"Show N unparsed rows"** sends the table it filters
+  (`unparsed_where_fragment(def_id, source_id)`): on the merge every
+  input exists, but on a member's own table naming the one it lacks is
+  "no such column", so it is left out there. **Sessions** record the
+  inputs a table lacked (`absent_inputs`, `_session_derived_def`) and
+  the load allows exactly those — not every missing input, or a parent
+  that failed to come back would leave its child silently empty, which
+  is what the warning exists for. **The multi-input preview** on a merge
+  used to read the first member alone; that member now shows only the
+  first input, never the second, so `_preview_multi_on_merge` reads
+  rows from every member that has any input, budget split evenly
+  (`_sample_column_in_view`'s reasoning). The one-column previews read
+  the first member that HAS the column (`_derive_preview_member`).
+  One edge left as it was: a member with a DERIVED column named like a
+  merge file column it lacks (_member_column says it lacks it) has that
+  derived column found by `_find_column`, so a derive on the merge reads
+  it there. Rare enough to leave, and it was the behavior before.
+  tests/test_derived_merge_partial.py, test_merge_mismatched.py.
+- **Row as JSON can include a merge's "From table" column, as each
+  member's own name** (`timeparse.table_label_param` /
+  `table_label_input`, `Store._merge_derive_params`, `_input_ref`'s
+  `label`). The dialog lists every merge column for Row as JSON, From
+  table first, and Add column used to be refused on it. No member holds
+  that column — the merge projects each member's label as a constant
+  (`_member_projection`, `Store._table_label`: nickname, else file
+  name) — so a member's definition has nothing to read under that name.
+  An op opts in by declaring a param of type `table_label` (`hidden`,
+  so the dialog draws nothing; row_json's is `table_column`). On a merge
+  the store, never the caller, sets it to the input that is the merge's
+  source column (`_merge_derive_params`, on create, re-derive and the
+  merge preview; a value the caller sent is dropped first), and every
+  reader of the definition's inputs gives that input the table's label
+  as a SQL literal (`_input_ref(..., label=)`): the backfill (its own
+  slot, so the same name unmarked in another definition of the pass is
+  still a column), both multi-input previews, and `_had_input_sql`,
+  which leaves it out — every row has a name, and counting it would make
+  every row one that had input. The label wins over a member column of
+  the same name: on a "shared columns" merge a member can have a file
+  column called From table that the merge doesn't show, and the merge's
+  label still names the table. `_settle_table_label` drops the param
+  once it names no input (the analyst took From table out of the list).
+  It is a param rather than a rule about names because a member can be
+  in two merges whose source columns are spelled differently ("From
+  table 2" beside a file column called From table), and because it then
+  travels for free: sessions carry it in params with the label in
+  `absent_inputs`, and Re-derive on the member's own table sends it
+  back as loaded. **A rename recomputes it** (`set_source_nickname` →
+  `_recompute_table_labels`): the merge's From table column follows a
+  rename at once, being per query, but the JSON is stored, and a row
+  whose JSON names its table differently from its own From table cell
+  says something the case doesn't. One job per rename, its cascade
+  reaching anything derived from the JSON; a column still building is
+  left to its own job (two jobs on one column race), so a rename during
+  that job is the one Re-derive has to fix. Other ops still refuse the
+  column: a coalesce or regex over it is a feature of its own, and the
+  param is how one would opt in. tests/test_derived_row_json.py.
+- **A merge shows a derived column only some of its tables have, under
+  "Keep every column"** (`_merge_columns`), empty in the others' rows,
+  as a file column only some files have is. It used to need every
+  member to have one of that name whatever the mode, so a column derived
+  on one table was missing from every merge that table was in — the
+  report was "derived columns are not being included in a merge". The
+  rule dated from before mismatched merges, when nothing could pad a
+  member's rows; `_member_projection` pads a missing derived column with
+  NULL as it does a file one, and `_member_column` (derived matches
+  derived only) is what says a member lacks it, so the read paths
+  needed nothing new. Matched by name among derived columns only, after
+  the file columns: a derived column named like ANY member's file
+  column, shown or not, is not the merge's (docs/notes/store.md's entry
+  on `_member_column` says why). Under "Only shared columns" it is
+  still every member or nothing. The column carries the FIRST HOLDER's
+  `derived_id`, which need not be members[0]'s, so
+  `list_derived_columns` on a merge reads the ids the column list
+  carries rather than the first member's definitions; `_derived_scope`
+  already took a merge's edits to the members that have the column, so
+  re-derive, rename and remove on the merge act on those and leave the
+  rest alone (the remove confirmation names them, from `members[].missing`).
+  Its type, status and failures are the holders' alone. One thing a
+  filter cannot do: **"Show N unparsed rows" on such a column** is
+  `name IS NULL AND <input> <> ''`, and on a table without the column
+  that has the input, every row with something in the input matches —
+  and no fragment can tell the merge's tables apart (no SELECT, no
+  member id; the From table column is optional). So
+  `unparsed_where_fragment` refuses there, naming the tables to open
+  (`_check_unparsed_on_merge`, a 400 from the route that the menu's
+  toast shows), and gives the fragment as before when no table without
+  the column has an input, where it is exact. The merge builder's Columns
+  tab marks a derived column DERIVED; eligibility and the fit chips stay
+  base columns only. tests/test_merge_partial_derived.py runs such a
+  column through every read path and every edit on the merge, with the
+  first member lacking it.
 - **A merge's derive is ONE job that backfills the members in turn**
   (`_backfill_derive_parts`, options `parts`: each member's def ids,
   plus `previous` on a re-derive). Create, a batch (named groups, a
@@ -581,7 +740,9 @@ see [docs/notes/README.md](README.md) for the whole set.
   in the next, so `value_type: "text"` used to make every regex, JSON,
   XML, decode, lookup and combine column text — and a size pulled out
   with a regex sorted 10 before 9 and compared `> 1000` as strings. The
-  rule is infer_type's (every non-empty value matches NUM_RE), run in
+  rule is infer_type's (every value that isn't blank or a NO_VALUE
+  placeholder such as "-" matches NUM_RE, and there is one;
+  `_sql_has_value`), run in
   SQL with REGEXP over the whole `drv_` column rather than a 500-row
   sample, and NUM_RE exactly rather than a cheaper GLOB: `_numeric_expr`
   gates the sort and the comparisons on the same pattern, so a column
@@ -603,6 +764,64 @@ see [docs/notes/README.md](README.md) for the whole set.
   or one quiet host would put the whole merge back to sorting as text.
   `derived_kind` is untouched: the menus that key on "extracted" still
   see one.
+- **A text-valued op's column is a DATETIME column when every value is
+  canonical** (`_sql_is_canonical_ts`: `YYYY-MM-DD HH:MM:SS`, optionally
+  `.digits`, nothing else). The point is a coalesce of two timestamp
+  columns (TimeCreated, Created0x10) being a timestamp column, not text
+  that looks like one. The rule is deliberately much narrower than the
+  import's DATE_RE and has no 80% allowance, because every reader of a
+  derived datetime column takes it as canonical by construction: sort
+  skips `_time_sort_columns`, the timeframe skips `_column_is_date_led`,
+  the histogram and the Timeline use the value as stored rather than
+  TS_NORMALIZE. A value with a `T`, a zone, a one-digit hour or a US date
+  would be mis-sorted or mis-placed by all of those, so it keeps the
+  column text (deriving a timestamp from it is the way to a datetime
+  column). A fraction of any length is allowed: EvtxECmd writes seven
+  digits, and fractions of different lengths still sort right as text.
+  GLOB, not REGEXP, so the scan a timestamp column costs stays in C; it
+  runs only after the column has already been found not to be a number.
+  The merge's twin is datetime only when every member's copy is
+  ('empty' members say nothing, as for numbers). Existing columns typed
+  'text' before this keep it until a pass rewrites them; only NULL is
+  looked at on open.
+- **A coalesce over datetime columns WRITES canonical, so the rule above
+  holds whatever each input stores** (`combine._coalesce`,
+  `timeparse.canonical_timestamp`, `Store._multi_input_state`). The rule
+  above alone made the coalesce a datetime column only when every table
+  happened to store `YYYY-MM-DD HH:MM:SS`. An ISO stamp with a `T` and a
+  `Z` in one table and a US date in the other look alike in the grid
+  (every datetime column is shown in the case's format, and sorted
+  through TS_NORMALIZE), so the analyst saw two timestamp columns in one
+  format combine into a text column showing two shapes as stored. Typing
+  the column datetime anyway is not the fix, for the reason above: every
+  reader of a derived datetime column compares it as stored. So the op
+  changes what it writes instead, and only when every input the table
+  HAS is a datetime column; a text column among them keeps the old
+  copy-as-stored. The op learns its inputs' types from
+  `state["input_types"]`, which the backfill and both previews build in
+  `_multi_input_state` from the table being derived: per member on a
+  merge, as each member's backfill reads it, so a member with only
+  TimeCreated and one with only Created0x10 are each all-datetime (a
+  lacked input is None and says nothing). The merge preview used to share
+  one state across members; it now layers each member's types over one
+  `prepare`.
+  `canonical_timestamp` reads the four families DATE_RE types a column
+  by, the way tsformat.js's parseTimestamp reads them for display (so the
+  time written is the time the grid showed), and keeps the fraction AS
+  WRITTEN rather than `_fmt`'s six digits: EvtxECmd's seven survive, and
+  fractions of any length sort right as text. Unlike the grid it applies
+  a zone (`_trailing_zone`, as the datetime ops do): an offset is
+  converted to UTC, whole minutes so the fraction is unchanged, and a
+  named zone it can't convert (EST) is not read, since the wall-clock
+  time would sit hours off among UTC ones. A date the calendar lacks is
+  not read either (SQLite's date functions would answer NULL for it in
+  the histogram and the Timeline). An input value that doesn't read is
+  passed over like a blank, so the next column's time wins; a row with
+  something in it and no time anywhere is NULL, which `_had_input_sql`
+  counts as unparsed, as a timestamp parse's failure. A column made
+  before this holds the stored text until a Re-derive.
+  tests/test_derived_coalesce_timestamps.py,
+  tests/ui/test_coalesce_timestamp_shapes_ui.py.
 - **That open-time typing runs on a thread, never inside `Store()`.**
   It shipped inline at the end of `__init__`, under the writer lock, and
   one number column is a full scan — so a case with a few million rows
@@ -620,3 +839,90 @@ see [docs/notes/README.md](README.md) for the whole set.
   own type, which is what every derived column read before any of this
   (tests/test_derived_types.py holds `Store()` and /api/case/open to
   returning while it is held).
+- **A timestamp column records how much of a second it carries, and the
+  default display format shows that much** (`derived_columns.subsecond`,
+  `Store._derived_subsecond`, tsformat.js's `withFraction`). The report
+  was "converting an epoch to a timestamp loses resolution past
+  seconds", and the stored value never did: `1764100000087` was
+  `2025-11-25 19:46:40.087000` all along, and the derive preview showed
+  it. But the grid shows a datetime column in the case's format, which
+  is `YYYY-MM-DD HH:MM:SS` unless someone changes it, so the column was
+  shown cut to the second, every row of a second alike. `subsecond` is
+  0, 3 (milliseconds) or 6 (finer), and only the inherited `'iso'` is
+  widened by it, to `iso_ms` or `iso_us`. Every other format is a choice
+  about precision or layout already (there is no US format with a
+  fraction to widen to), and a format picked on the column wins, which
+  is also how an analyst sees such a column to the second. The header
+  menu ticks what tsFormatFor returns, so it ticks the widened format.
+  Three choices worth keeping:
+    - **Read off the values, not the op's unit.** "auto" picks a unit
+      per value, a seconds column can carry a fraction on some rows
+      only, and FILETIME, WebKit and .NET write `.000000` for a whole
+      second. A fraction of all zeros is no fraction (a column of whole
+      seconds isn't shown with `.000` on every row), and digits past the
+      millisecond decide 3 against 6 over every value, never a sample:
+      a sample that called a microsecond column milliseconds would cut
+      digits off the rows it didn't read, and say nothing.
+    - **When it is read.** At the end of a pass, beside inferred_type
+      and under the same rules: NULL after a pass that failed and
+      cleared its values, read again after a cancel, and filled in by
+      the open-time pass (`_type_unlooked_derived_columns`, now two
+      kinds of look) for a case from before the column existed. Until
+      then the column is shown as before. Two GLOB scans in C, ordered
+      so the usual columns stop early (none: one scan of short values;
+      microseconds: the first value with one); a millisecond column is
+      the full scan.
+    - **Timestamp ops only.** A text op typed datetime by inferred_type
+      (a coalesce of TimeCreated and Created0x10) has subsecond NULL and
+      keeps the inherited format, so it shows each row as its own table's
+      column shows it. Widening it would make the coalesced column and
+      its inputs disagree on screen about the same stored value.
+  The merge's twin takes the most any member carries. The SQLite
+  import's Chrome-time conversion records the same key on the imported
+  column (`_subsecond_digits`, tallied as it converts), so a column
+  converted there is shown like one converted here; docs/notes/ingest.md.
+  Nanosecond epochs are still kept to the microsecond, the canonical
+  shape's six digits (`_parse_unix`).
+- **A custom pattern is one op, `custom_pattern`, and a saved format is
+  that op with its pattern filled in** (`timeparse.compile_pattern`,
+  `workspace.TimestampFormats`, `/api/timestamp_formats`). The column's
+  definition stores the pattern, never the saved format's id: a session
+  carries it to a machine with no such format, Re-derive edits it, and
+  editing or deleting the saved format changes no column — the case
+  never reads `workspace/` (invariant #8). The op is
+  `hidden_from_detect` (with no pattern it reads nothing); detection
+  tries the SAVED patterns instead, which the two detect routes pass in
+  as `custom_formats` because the store does not read the workspace.
+  They rank ahead of the built-ins and so win a tie, on purpose: a saved
+  `dd/MM/yyyy` reads every column of days ≤ 12 exactly as fully as the
+  US format does, and someone who saved it was telling us which one
+  their evidence is. Detection holds a saved pattern to the 1990–2100
+  window (`detect_pattern`), as the numeric formats are held — a
+  `yyyyMMdd` pattern reads eight-digit record numbers as dates — and
+  the parser itself does not, as ISO 8601's does not.
+- **The pattern letters are read the way people write them, not as
+  .NET reads them.** "dd-mm-yyyy hh:mm:ss" is how a ticket or a vendor
+  manual describes a stamp, and to .NET that is day-MINUTE-year on a
+  12-hour clock. So an m-run is a minute when the nearest field before it
+  is an hour or the nearest after it is a second (punctuation between
+  is fine, whitespace is not), else a month; only when that leaves two
+  months does case decide (`_settle_minutes`). `hh` and `HH` are the
+  same hour, made 12-hour only by a `tt` the pattern reads. A run of
+  numbers with nothing between them (`yyyyMMddHHmmss`) is read at full
+  width, or `2026314` would be March 14 or December 3 depending on
+  backtracking. Change any of this and `test_custom_timestamp_formats.py`
+  says which reading moved.
+- **A pattern has to account for the whole timestamp, or the value is
+  NULL.** The regex ends `(?![:.,]?\d)`, so a value that goes on with
+  seconds or a fraction the pattern stops short of is unparsed rather
+  than truncated; a date-only pattern refuses a value with a time after
+  it (`_TIME_FOLLOWS_RE`, built on `DATE_TIME_SEP`), which would
+  otherwise be the silent midnight the ingest readers had (above); and
+  a pattern with no `tt` refuses a value whose time is followed by an
+  AM/PM (`_MERIDIEM_FOLLOWS_RE`) — twelve hours early otherwise. Any
+  other trailing text is left alone, exactly as the built-in text
+  formats leave it, and a zone there goes through `_zoned`. The
+  example a pattern is shown with (`CompiledPattern.example()`) is
+  written for 2026-03-14 13:22:01.482391: a day above 12, an afternoon
+  hour, and month/minute/second all different, so what each letter
+  means is visible in one value.

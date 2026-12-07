@@ -4,10 +4,11 @@ any single case.db, so it survives switching between cases and travels
 with the app folder (airgapped/portable, same spirit as CLAUDE.md's
 no-CDN rule).
 
-Eleven small stores, each backed by its own JSON file under workspace/.
+Thirteen small stores, each backed by its own JSON file under workspace/.
 Adding one means adding it here too — this list read "eight" for three
 stores longer than it was true:
-  cases.json              the home screen's case registry
+  cases.json              the home screen's case registry, and the folders
+                           each case group files under (groups)
   filters.json            saved/cyclable filters ([ and ] in the grid) — also
                            the one mechanism behind the "suggested filter"
                            banner a matching header set gets on open; there's
@@ -46,6 +47,12 @@ stores longer than it was true:
   dashboards.json         the dashboard library — boards saved machine-wide
                            from a board's "Save to library…" and added to any
                            case from the sidebar's Dashboards → Library rows
+  timestamp_formats.json  the analyst's own timestamp parsing patterns
+                           (dd-MM-yyyy HH:mm:ss and the like), offered in the
+                           derived-column dialog's Format list beside the
+                           built-in ones and tried by format detection. A
+                           column made with one stores the pattern itself, so
+                           the case never depends on this file
   app_settings.json       app-wide display preferences, e.g. the default
                            timestamp format for cases that don't set their
                            own — a case's own choice lives in the case
@@ -76,7 +83,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import paths
+from . import paths, timeparse
 from .store import DEFAULT_TAGS
 
 # WINNOW_WORKSPACE_DIR relocates the registry/prefs/lock directory for one
@@ -304,10 +311,130 @@ class CaseRegistry:
     def _load(self) -> list[dict]:
         return _read(self.FILE, {"cases": []})["cases"]
 
-    def _save(self, items: list[dict], next_id: int | None = None) -> None:
+    def _save(self, items: list[dict], next_id: int | None = None,
+              groups: dict | None = None) -> None:
         data = _read(self.FILE, {"cases": []})
         floor = max(_next_id(items), int(data.get("next_id") or 0), next_id or 0)
-        _write(self.FILE, {"cases": items, "next_id": floor})
+        out = {"cases": items, "next_id": floor}
+        # The groups' folders ride along on every save; a write about the
+        # cases must not drop them.
+        kept = groups if groups is not None else data.get("groups")
+        if kept:
+            out["groups"] = kept
+        _write(self.FILE, out)
+
+    # ------------------------------------------------ group folders
+    #
+    # A case group is free text on each case, not a record of its own, so
+    # what belongs to a group is kept beside the list, under "groups", by
+    # the group's name: {name: {"folders": [{path, added_at, from_case}]}}.
+    # A group can have several folders. The first is where + New case
+    # starts a case in the group; the folder browser pins them all for
+    # every case in it.
+    #
+    # The first folder comes from the group's first case: filing a case
+    # in a group with no record (or with every folder removed) records
+    # that case's folder, with the case's id as from_case. More are added,
+    # removed and reordered from the group's list on the home screen. A
+    # group from before this record has none on file; until one is
+    # written it reads as its oldest case's folder (lowest id), so every
+    # group has a folder from the start.
+
+    def _group_records(self) -> dict:
+        data = _read(self.FILE, {"cases": []})
+        groups = data.get("groups")
+        return {k: dict(v) for k, v in groups.items() if isinstance(v, dict)} if isinstance(groups, dict) else {}
+
+    def _store_group_records(self, records: dict) -> None:
+        self._save(self._load(), groups=records)
+
+    @staticmethod
+    def _oldest_folder(items: list[dict], group: str) -> list[dict]:
+        first = min((c for c in items if c.get("group") == group), key=lambda c: c["id"], default=None)
+        if first is None:
+            return []
+        return [{"path": os.path.dirname(first["path"]), "added_at": None, "from_case": first["id"]}]
+
+    def group_folders(self) -> dict:
+        """{group name: {"folders": [{path, added_at, from_case: {id, name}
+        | None}]}} for every group that has a case in it, its first folder
+        first. A group with no case left is not listed: it isn't anywhere
+        on screen to have one."""
+        with _LOCK:
+            items = self._load()
+            records = self._group_records()
+        by_id = {c["id"]: c for c in items}
+        out = {}
+        for group in sorted({c.get("group") for c in items if c.get("group")}):
+            rec = records.get(group)
+            folders = rec.get("folders") if rec is not None else self._oldest_folder(items, group)
+            listed = []
+            for f in folders or []:
+                if not isinstance(f, dict) or not f.get("path"):
+                    continue
+                who = by_id.get(f.get("from_case"))
+                listed.append({"path": f["path"], "added_at": f.get("added_at"),
+                               "from_case": {"id": who["id"], "name": who["name"]} if who else None})
+            out[group] = {"folders": listed}
+        return out
+
+    def group_folder_paths(self, group: str) -> list[str]:
+        """The group's folders, first one first; [] for no group."""
+        if not group:
+            return []
+        return [f["path"] for f in (self.group_folders().get(group) or {}).get("folders", [])]
+
+    def claim_group_folder(self, case_id: int) -> None:
+        """A case filed in a group with no folder gives the group one.
+        Called whenever a case is created in a group or moved into one.
+        A group never written down takes its oldest case's folder, which
+        is this case's when the group is new; one whose folders were all
+        removed takes this case's. A group that has a folder keeps what it
+        has, wherever this case was filed."""
+        with _LOCK:
+            items = self._load()
+            rec = next((c for c in items if c["id"] == case_id), None)
+            group = (rec or {}).get("group")
+            if not group:
+                return
+            records = self._group_records()
+            if group not in records:
+                folders = self._oldest_folder(items, group)
+            elif not records[group].get("folders"):
+                folders = [{"path": os.path.dirname(rec["path"]), "added_at": None, "from_case": rec["id"]}]
+            else:
+                return
+            folders[0]["added_at"] = _now()
+            records[group] = {**records.get(group, {}), "folders": folders}
+            self._store_group_records(records)
+
+    def edit_group_folders(self, group: str, *, add: str | None = None, remove: str | None = None,
+                           make_first: str | None = None) -> None:
+        """Add a folder to the group (at the end), take one off, or move
+        one to the front, where new cases in the group start. A group still reading its oldest case's folder
+        has that written down first, so taking it off leaves none rather
+        than bringing it back."""
+        with _LOCK:
+            items = self._load()
+            records = self._group_records()
+            rec = records.get(group)
+            folders = list(rec.get("folders") or []) if rec is not None else self._oldest_folder(items, group)
+            if rec is None and folders:
+                folders[0]["added_at"] = _now()
+
+            def same(f: dict, p: str) -> bool:
+                return os.path.normcase(os.path.abspath(f["path"])) == os.path.normcase(os.path.abspath(p))
+
+            if add:
+                add = os.path.abspath(add)
+                if not any(same(f, add) for f in folders):
+                    folders.append({"path": add, "added_at": _now(), "from_case": None})
+            if remove:
+                folders = [f for f in folders if not same(f, remove)]
+            if make_first:
+                folders.sort(key=lambda f: not same(f, make_first))
+            records[group] = {**(rec or {}), "folders": folders}
+            self._store_group_records(records)
 
     def _allocate_id(self, items: list[dict]) -> int:
         data = _read(self.FILE, {"cases": []})
@@ -926,7 +1053,12 @@ class ImportProfiles:
     def upsert(
         self, profile_id: int | None, name: str, extensions: list[str] | None,
         include_patterns: list[str], exclude_patterns: list[str], recursive: bool,
+        text_delimiter: str | None = None, text_has_header: bool = False,
     ) -> dict:
+        """`text_delimiter` is what the "other text files" type's files
+        are split on (None: one line per row), and `text_has_header`
+        whether their first row is a header then. A profile saved before
+        they existed has neither, which reads as one line per row."""
         with _LOCK:
             items = self._load()
             rec = next((p for p in items if p["id"] == profile_id), None) if profile_id else None
@@ -934,12 +1066,14 @@ class ImportProfiles:
                 rec.update(
                     name=name, extensions=extensions, include_patterns=include_patterns,
                     exclude_patterns=exclude_patterns, recursive=recursive,
+                    text_delimiter=text_delimiter, text_has_header=text_has_header,
                 )
             else:
                 rec = {
                     "id": _next_id(items), "name": name, "extensions": extensions,
                     "include_patterns": include_patterns, "exclude_patterns": exclude_patterns,
-                    "recursive": recursive, "created_at": _now(),
+                    "recursive": recursive, "text_delimiter": text_delimiter,
+                    "text_has_header": text_has_header, "created_at": _now(),
                 }
                 items.append(rec)
             self._save(items)
@@ -1012,6 +1146,92 @@ class PluginPrefs:
         return self.disabled()
 
 
+class TimestampFormats:
+    """The analyst's own timestamp parsing patterns ("Firewall logs":
+    dd-MM-yyyy HH:mm:ss), kept beside the built-in formats in the derived
+    column dialog and tried by detection — timeparse.detect's
+    `custom_formats`, so the post-import "looks like…" hint finds them too.
+
+    Machine-wide rather than per case, for the reason import profiles are:
+    one vendor's layout turns up case after case. And the case never needs
+    this file: a column made from a saved format stores the pattern itself
+    in its params (op `custom_pattern`), so it re-derives, exports and
+    travels in a session on a machine that has never heard of the format,
+    and deleting or editing one here changes no column (invariant #8).
+
+    Named records with an explicit id, like import profiles. A name is
+    unique without regard to case, and a pattern has to compile — it is
+    refused here, with timeparse's message, rather than saved and then
+    failing in a dialog later. A record a hand edit broke is listed (the
+    route says what is wrong with it) and never tried by detection."""
+
+    FILE = "timestamp_formats.json"
+    NAME_MAX = 80
+
+    # A record a hand edit left without an id, a name or a pattern is
+    # skipped, not dropped: it stays in the file for whoever made it, and
+    # each write carries it through untouched.
+    @staticmethod
+    def _usable(r: Any) -> bool:
+        return (isinstance(r, dict) and isinstance(r.get("id"), int) and not isinstance(r.get("id"), bool)
+                and isinstance(r.get("name"), str) and isinstance(r.get("pattern"), str))
+
+    def _raw(self) -> list:
+        return _read(self.FILE, {"formats": []})["formats"]
+
+    def _load(self) -> list[dict]:
+        return [r for r in self._raw() if self._usable(r)]
+
+    def _save(self, items: list) -> None:
+        _write(self.FILE, {"formats": items})
+
+    def list(self) -> list[dict]:
+        with _LOCK:
+            return self._load()
+
+    def _clean(self, items: list[dict], name: str, pattern: str, own_id: int | None) -> tuple[str, str]:
+        name = str(name or "").strip()
+        pattern = str(pattern or "").strip()
+        if not name:
+            raise ValueError("Give the format a name.")
+        if len(name) > self.NAME_MAX:
+            raise ValueError(f"A format's name can be at most {self.NAME_MAX} characters.")
+        timeparse.compile_pattern(pattern)   # PatternError is a ValueError, worded for the analyst
+        if any(r["name"].lower() == name.lower() and r["id"] != own_id for r in items):
+            raise ValueError(f"There is already a format called \u201c{name}\u201d.")
+        return name, pattern
+
+    def create(self, name: str, pattern: str) -> dict:
+        with _LOCK:
+            raw = self._raw()
+            items = [r for r in raw if self._usable(r)]
+            name, pattern = self._clean(items, name, pattern, None)
+            ids = [r["id"] for r in raw if isinstance(r, dict) and type(r.get("id")) is int]
+            rec = {"id": max(ids, default=0) + 1, "name": name, "pattern": pattern, "created_at": _now()}
+            raw.append(rec)
+            self._save(raw)
+            return rec
+
+    def update(self, format_id: int, name: str, pattern: str) -> dict:
+        with _LOCK:
+            raw = self._raw()
+            items = [r for r in raw if self._usable(r)]
+            rec = next((r for r in items if r["id"] == format_id), None)
+            if rec is None:
+                raise KeyError(format_id)
+            rec["name"], rec["pattern"] = self._clean(items, name, pattern, format_id)
+            self._save(raw)
+            return rec
+
+    def delete(self, format_id: int) -> None:
+        with _LOCK:
+            raw = self._raw()
+            kept = [r for r in raw if not (self._usable(r) and r["id"] == format_id)]
+            if len(kept) == len(raw):
+                raise KeyError(format_id)
+            self._save(kept)
+
+
 class AppSettings:
     """System-wide UI preferences that belong on the machine rather than in
     any one case file — currently just the default timestamp display
@@ -1025,10 +1245,11 @@ class AppSettings:
 
     FILE = "app_settings.json"
     DEFAULTS = {"default_ts_format": "iso", "remote_session": False}
-    # Mirrors app.js's TS_FORMATS. A value outside this set would silently
+    # Mirrors tsformat.js's TS_FORMATS (tests/test_timestamp_dmy.py holds
+    # the two together). A value outside this set would silently
     # fall through formatTimestamp's switch and render raw, so it's
     # rejected here rather than stored and quietly ignored.
-    TS_FORMATS = {"raw", "iso", "iso_ms", "iso_us", "date", "time", "us", "us_date"}
+    TS_FORMATS = {"raw", "iso", "iso_ms", "iso_us", "date", "time", "us", "us_date", "dmy"}
 
     def get(self) -> dict:
         with _LOCK:
@@ -1549,6 +1770,7 @@ timeline_templates = TimelineTemplates()
 tags = TagTemplate()
 column_layouts = ColumnLayouts()
 import_profiles = ImportProfiles()
+timestamp_formats = TimestampFormats()
 plugin_prefs = PluginPrefs()
 plugin_bundles = PluginBundles()
 dashboard_library = DashboardLibrary()

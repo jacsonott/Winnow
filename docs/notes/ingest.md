@@ -1,4 +1,4 @@
-# Ingest: CSV, raw text, JSON, SQLite, Excel, Plaso, IIS logs, key=value logs, login records, archives, folders, drops, jobs
+# Ingest: CSV, raw text, JSON, SQLite, Excel, Plaso, IIS logs, key=value logs, login records, body files, secure logs, gzipped files, archives, folders, drops, jobs
 
 Every path that turns a file on disk into a `src_<id>` table, and the
 background-job machinery all of them run through. Invariant #1 (source
@@ -20,7 +20,14 @@ see [docs/notes/README.md](README.md) for the whole set.
   analyst opts in per column (`timestamp_columns`, pre-checked by
   `preview_sqlite_tables`' heuristic when a column's name and sampled
   values look like one, via `_webkit_to_iso`) — never automatically, and
-  never in place in the source file. A BLOB value becomes `<N bytes>`
+  never in place in the source file. The conversion keeps every
+  microsecond, in integers (`…T13:07:00.123456Z`): it went through the
+  float `unix_us / 1_000_000` and was then cut to the millisecond, so
+  visits a few hundred microseconds apart imported as one time. A
+  converted column records `subsecond` on its column entry, as a derived
+  timestamp column does (docs/notes/derived.md), so the default display
+  shows its fraction; a column this import did not convert carries no
+  such key. A BLOB value becomes `<N bytes>`
   rather than attempting to stringify binary data. A TEXT value that is
   not valid UTF-8 is decoded with U+FFFD (`_lenient_text_factory`) and
   counted (`undecodable_values`, in the jobs toast and the log): sqlite3's
@@ -107,6 +114,59 @@ see [docs/notes/README.md](README.md) for the whole set.
   macros never executed); legacy binary `.xls` is deliberately out of
   scope. Like SQLite files, workbooks are excluded from directory import
   — which sheets to pull is a per-file choice.
+- **A gzipped single file** (`winnow/gzipped.py`) is read as the file
+  inside it, by the reader that file's NAME asks for: `events.json.gz` is
+  json, `u_ex240501.log.gz` an IIS log, `hostd.0.gz` the esxi_logs
+  plugin's, `messages.gz` raw text. Two rules, deliberately split:
+  **routing is by name** (`inner_name`/`routing_name`, whose one job is to
+  refuse a TARBALL — `.tar.gz` and `.tgz` are many files and stay
+  archive.py's), **decompressing is by content** (`is_gzip`: the first two
+  bytes, so a gzip stream under any name is unwrapped and a `.gz` that
+  isn't one is read as it is). The client keeps the same split
+  (merge.js's `gzipInner`, `importKindFor`).
+  Every reader wants a real file on disk — JSON's two passes, an encoding
+  sniff that seeks, sqlite3 and openpyxl, a plugin parser that takes a
+  path — so the import writes a decompressed copy into a private mkdtemp
+  under the INNER name and reads that: the name is where an IIS format, a
+  SQLite table's `<stem>.<table>` default name and a plugin's log type
+  come from. **Where the decompression happens is two places on purpose.**
+  `reads_gzipped` wraps every `Store.ingest_*` that takes a path, so the
+  by-path routes, a session re-import and the association quick look all
+  work without remembering to; the JOB WORKER decompresses first (one
+  copy for a multi-table sqlite/xlsx job, a progress bar and a cancel
+  point while it runs), which makes the decorator a two-byte check there.
+  The table records the `.gz`, not the copy — `recorded_path`, the
+  mechanism an upload's spool already uses, in a `finally` so rows a
+  failed read kept say so too.
+  **`file_hash` is the hash of the CONTENT** (the copy's), so the same
+  evidence has one fingerprint compressed or not and a session recorded
+  against `events.json` matches a case that imported `events.json.gz`;
+  `_content_hash` is what re-checks a path that way
+  (`_reimport_session_source` compares it before reading, and would
+  otherwise refuse every gzipped source it was asked to re-import).
+  Two tables sharing a hash is already handled — invariant #10 tells them
+  apart by name, columns and row count.
+  Untrusted input, so: the decompressed size is counted as it is written
+  and stops at archive.py's 32 GB cap (`MAX_BYTES`, read inside
+  `decompress` rather than bound as a default argument so a test can
+  lower it), damage is a `GzipError` (a ValueError → 400 / a job error)
+  with nothing imported and no partial copy — archive.py's rule, since a
+  truncated file imports as if it were whole — and a disk-full OSError is
+  let out as itself for diskspace.py to word. The probes that say what a
+  file IS read inside it too (`looks_binary` first of all: compressed
+  bytes are full of NULs, so every `.gz` was turned away as binary by the
+  "other text files" gate), and the previews read a bounded DECOMPRESSED
+  head (`head_and_end`, `inflate_head` for an upload's compressed head)
+  with `complete` meaning "the stream ended in it" rather than "shorter
+  than the cap". `_read_head` uses `read1`, not `read`: a buffered
+  `read(n)` keeps going until it has n bytes, so a damaged stream raised
+  with everything it had decompressed still in the buffer and a preview
+  of it showed nothing at all. The folder scan matches by the inner
+  extension (`events.csv.gz` under `.csv`), and the browser inflates a
+  picked file's head itself with `DecompressionStream` — native, so the
+  airgap rule holds — to recognise a compressed FortiGate log or a
+  renamed wtmp before it uploads. tests/test_gzip_import.py,
+  tests/ui/test_gzip_queue.py.
 - Archive expansion (`expand_archive`, winnow/archive.py) is how support
   bundles and UAC collections come in: zip/tar/tgz/gz expand RECURSIVELY
   (per-subsystem tgz inside the bundle, gzipped rotated logs) into a
@@ -153,6 +213,14 @@ see [docs/notes/README.md](README.md) for the whole set.
   names (`aux.log` included) are rewritten with `_` — two that come
   out the same are kept apart by `free_path` like any other clash.
   Tested with the Windows rules forced, since the suite runs on POSIX.
+  **Every member keeps the date the archive stored** (`_copy_stream`'s
+  `mtime`: tar's `member.mtime`, zip's `date_time`, a gzip header's
+  MTIME, else the `.gz` file's own). Extraction used to stamp everything
+  "now", which nothing read until the secure log reader dated its
+  year-less stamps from the file's modified time: an auth.log from a
+  UAC tarball expanded in January dated its December lines a year late.
+  The date is set on the path the member actually landed at, which
+  `free_path` may have renamed. tests/test_archive_ingest.py.
 - Plaso ingest (`ingest_plaso`, plasoread.py) reads a `.plaso` storage
   file — a SQLite db of serialized attribute containers — as ONE flat
   timeline table, no plaso install involved. Both on-disk generations are
@@ -188,6 +256,29 @@ see [docs/notes/README.md](README.md) for the whole set.
   line (each pass); a single `.json` document has to be `json.load()`ed
   whole (no generic streaming parser in the standard library) — memory use
   scales with file size for that shape specifically.
+  **A `.json` is read by its content, not its name** (`_json_file_is_lines`):
+  Velociraptor, cloud audit-log exports and `jq -c` all write JSON Lines
+  as `.json`, and read as one document those failed at line 2 with
+  "Extra data". The first `JSON_SHAPE_PROBE_BYTES` (the encoding probe's
+  1 MiB) decide: JSON Lines when the first non-blank line is a whole
+  JSON value with more after it, or two non-blank lines in a row each
+  are one (`_head_is_json_lines`). Neither can happen in a document json
+  would accept — values end where they end, strings can't span lines,
+  and two values in a row need a comma — so the check never takes a
+  valid document away from the document reader; that is the property to
+  keep if it is ever loosened (a fuzz over pretty-printed random
+  documents flagged none). The second rule is what lets a file whose
+  FIRST line is broken (a cut-off write, a tool's header line) still
+  read as lines, with that line counted bad. A first line longer than
+  the whole probe can't be judged from it, so the document read catches
+  it instead: json's "Extra data" after a value that sat on one line,
+  with the extra starting on a later line, re-reads the text already in
+  memory as lines (`_json_lines_after_all`). Pretty-printed values back
+  to back also stop at "Extra data" but keep that error — line by line
+  they would only be every line unreadable. `.jsonl`/`.ndjson` are
+  never asked: lines by name, as before. The probe decodes with
+  `errors="replace"`, not `TEXT_DECODE_ERRORS`, because the cp1252
+  fallback count is the import's report of what it read.
   **The column set is capped at `JSON_MAX_COLUMNS` (1,000).** SQLite
   refuses a table past 2,000 columns, and ONE record with more keys than
   that (attacker-chosen HTTP header names, an environment dump) failed
@@ -272,6 +363,17 @@ see [docs/notes/README.md](README.md) for the whole set.
   rides through the jobs routes and the ingest record (`column_types`,
   with the picked `log_format`), so a session re-import types the same.
   tests/test_iis_logs.py.
+- **The import preview sends only the types the analyst picked**
+  (importer.js: `picked`; a `{column: type}` map for IIS and key=value,
+  a positional list with `null` for every untouched column for delimited
+  text, which `_given_types` reads as "infer"). It used to send its own
+  reading of its first 50 rows for EVERY column the moment one heading
+  was changed, and an explicit type overrides the import's inference, so
+  setting the timestamp column's type made every byte count the preview
+  happened to see as empty a text column for good: no 500-row sample, no
+  look past it (`_type_past_sample`, docs/notes/store.md). `IngestPath`
+  and `IngestJsonPath` take `list[str | None]` for it.
+  tests/test_number_columns.py.
 - **Key=value logs (FortiGate, the other Fortinet products) are
   recognised by their first line** (`kvread.looks_like`,
   `store.looks_like_kv_log`, `Store.ingest_kv`, kind `kv`). They have no
@@ -316,7 +418,10 @@ see [docs/notes/README.md](README.md) for the whole set.
   `Timestamp (local)` — the device clock, unconverted — when any line
   lacks one, because a column that is UTC on some rows and local on
   others can't be ordered. `tz` is pinned to text (it infers as a
-  number). NUL runs, the live-file second pass (`FileChanged`) and the
+  number; `kvread.TEXT_KEYS`, which the open-time number typing pass
+  skips by name too). A key only traffic lines carry (`sentbyte`,
+  `rcvdbyte`) is empty for every event line before them, so it is typed
+  past the sample (docs/notes/store.md). NUL runs, the live-file second pass (`FileChanged`) and the
   `{column: type}` map are IIS's, for the same reasons. Folder imports
   and session re-import (`_SESSION_READERS`, the ingest record's
   `column_types`) carry kind `kv`. tests/test_kv_logs.py,
@@ -374,6 +479,126 @@ see [docs/notes/README.md](README.md) for the whole set.
   under no layout, is a ValueError naming why. headers.json (version 5)
   gives the table a Timeline summary. tests/test_utmp_logs.py,
   tests/ui/test_utmp_queue.py.
+- **Body files (TSK 3.x / mactime) are a core reader, not a plugin's**
+  (`bodyread.py`, `Store.ingest_bodyfile`, kind `bodyfile`). The format is
+  `MD5|name|inode|mode|UID|GID|size|atime|mtime|ctime|crtime`, written by
+  `fls -m`, UAC (`bodyfile/bodyfile.txt`), MFTECmd `--body` and
+  Volatility `--output=body`. It used to have no reader at all: a
+  `bodyfile.txt` was sniffed as pipe-delimited with `/etc/passwd`'s line
+  for a header and its times left as epoch integers. **Recognized by name
+  first** (`bodyread.name_says`: `bodyfile`, `bodyfile.txt`, `*.body`, an
+  expansion's ` (2)`; not `bodyfile.gz`, which is an archive, nor
+  `bodyfile.csv`, which may well be mactime's CSV) at every router a wtmp
+  name is asked at, with its own folder-scan chip
+  (`BODYFILE_IMPORT_TYPE`, on by default, "body files not selected" when
+  a saved profile leaves it out). **Under another name, by the first
+  line** (`bodyread.looks_like`, `store.looks_like_bodyfile`,
+  `looksLikeBodyfile` in merge.js), asked about the same files a
+  key=value log is and right after it, `/api/ingest/recognise` included.
+  **The name may hold `|`** (Linux allows it), so the line is split as
+  MD5 = first field, the nine after the name = the last nine
+  (`rsplit("|", 9)`), name = the rest; a fixed split shifts every field
+  after it. One regex with the name as `(.*)` did the same job at 5.6 µs
+  a line, from backtracking over every name, against 1.5 µs split;
+  a whole-disk body file is millions of lines. **A TSK 2.x line is
+  refused, not misread** (`_TSK2`): its sixteen fields read as 3.x put
+  the 2.x mode string and link count into the name and every later field
+  one or two columns off, and all of them are numbers that pass 3.x's
+  checks; it is only asked about a line whose name already holds a pipe.
+  **Columns are the body file's own headers** (no `column_types`
+  anywhere): TSK's names for the eleven fields, in the file's order
+  (`MD5|name|inode|mode_as_string|UID|GID|size|atime|mtime|ctime|crtime`).
+  The first version renamed them (`Modified (UTC)`, `Name`, …) and put
+  the times first in MACB order so mtime would be the first datetime
+  column; that was reported as the reader "not retaining the headers", so
+  the names and order are the file's, and atime is what the Timeframe
+  filter, histogram and Timeline default to until mtime is picked. **A
+  header line** (`bodyread.header_names`: eleven names, the first naming
+  the hash, none a number, so no file's line passes for one; merge.js's
+  `isBodyfileHeader`) as the first line names the columns — a tool's own
+  `md5|file|st_ino|…` keeps its words — and is no row; `plan` returns it
+  as `header` and `rows` skips it and any copy of it (body files joined
+  with `cat`). `looks_like` reads past it to the line under it, so a
+  header alone, or over a line that isn't one, is not a body file.
+  Before this, a header line was an `Unparsed line` row and kept the
+  file from being recognized by content at all. size, UID and GID are
+  numbers, inode text (NTFS `entry-type-id`). Times are epoch seconds,
+  converted with `time.gmtime` (datetime below 1970 and past the year
+  3000, where Windows' gmtime stops) and a per-import cache, since a
+  disk's files share a few install and update times; a fraction (UAC's
+  `find -printf %T@` writes ten digits) is truncated to six, never
+  rounded into the next second, and `.000000` is kept as a tell. `0`,
+  `-` and empty are "not recorded" and stay empty, as mactime leaves
+  them off; a number no datetime can hold is kept as written. A line
+  that isn't one goes whole to `Unparsed line` (a column only a file
+  that needs it gets; `plan` reads every line to know), counted as
+  `unparsed_lines` in the result — in the job result whitelist, the
+  jobs toast and the log — and a file with no body line at all is
+  refused. Read through `_ingest_planned_lines`, so the encoding sniff,
+  NUL gaps, CRLF and the live-file second pass are IIS's. headers.json
+  (version 6) has the set "Body files (TSK / mactime)" for a Timeline
+  summary (name, then size, mode_as_string, UID, inode), matched on
+  TSK's names, so a file whose header line uses other names gets none. The esxi_logs plugin never
+  read body files and still doesn't; a UAC collection's
+  `bodyfile.txt` is this reader's whether the plugin is on or not.
+  tests/test_bodyfile.py, tests/ui/test_bodyfile_queue.py.
+- **Linux secure logs and auth.log are a core reader that ranks BELOW a
+  plugin's claim** (`secureread.py`, `Store.ingest_secure`, kind
+  `secure`). Recognized by name only (`secureread.name_says`: `secure`,
+  `auth.log`, logrotate's `-YYYYMMDD`, `.N`, `.old`, an expansion's
+  ` (2)`; `secureLogNamed` in merge.js is its twin and
+  tests/ui/test_secure_queue.py holds the two to one list), never by
+  content: a syslog line is what half of /var/log looks like, and
+  `messages` would read as a secure log that classifies nothing. Every
+  other built-in name (IIS, utmp, bodyfile, a kv first line) wins over
+  a plugin's extension claim; this one doesn't, deliberately. esxi_logs
+  claims `secure*`, `auth*` and every `.log`, and its shared schema is
+  what the shipped "ESXi / UAC triage" board counts SSH logins from;
+  taking those files off it when the plugin is on would empty that
+  board. So `_assoc_ingest` leaves `secure` out of the tuple of kinds
+  that skip plugin formats, the folder scan checks `by_ext or
+  by_filename_pattern` before `is_secure`, and `queueItem`'s
+  `pluginFormatFor` runs first. **Read as** is the way back: a plugin
+  item named like a secure log gets [plugin, secure] (an upload adds
+  text, as any plugin upload does), and csv/text get Secure log at the
+  end of their list. **Fixed columns** (`COLUMNS` + `COLUMN_TYPES`,
+  passed as `column_types`), so every secure log in a case merges and
+  matches one header set ("Linux secure / auth.log", headers.json
+  version 7). `classify` reads the message into Event, User, Source IP,
+  Source port, Auth method, Target user, TTY and Command; Message keeps
+  everything after the tag untouched. **Every pattern is a fullmatch
+  anchored on sshd's own words at the END of the line**, because the
+  user name in the middle is whatever the client sent: an
+  `Accepted … for x from 1.2.3.4 port 22 from 10.0.0.1 port 5 ssh2`
+  must put the real tail in Source IP, and tests/test_secure_log.py
+  has the attacker names. A line with no syslog stamp goes whole to
+  Message and is counted as `unparsed_lines`, toasted as "not a syslog
+  line, kept whole in Message" (jobs.js picks the wording by kind).
+  **The year.** BSD stamps have none. The rule is esxi_logs'
+  `_SyslogYears`, so the two readers agree on the same file: walk the
+  lines, count Dec→Jan wraps, and the LAST stamp is in the year of the
+  file's mtime, or the year before if it falls more than a day after
+  that mtime (`first_year`). The first line's year is the answer; an
+  analyst's `year` overrides it (the pane's **Year**, "of the first line",
+  1970–2100, validated in `_ingest_job_options` and `ingest_secure`).
+  `plan` returns it with `year_from` ("set" / "modified"), and the
+  ingest record is built from the PLAN (`_ingest_planned_lines` takes a
+  callable `ingest`), so a session re-import passes `year=` and dates
+  every line the same way however the file's mtime has moved since.
+  `_guess_session_reader` does not guess `secure`: a session with no
+  ingest record predates this reader, so its secure log was read as
+  text, and text is what reproduces its rows (and the rids its tags
+  name). **The mtime has to survive the
+  trip**: a path item reads the file's own; an upload's spool would be
+  "now", so the import window sends the browser's `lastModified` as a
+  `modified` form field (preview and job upload both) and the job route
+  `os.utime`s the spool with it; archives keep member dates (above).
+  RFC 3339 stamps (rsyslog's FileFormat, Ubuntu 23.10+) carry a year and
+  an offset and are converted to UTC; ESXi's own `auth.log` puts a
+  severity `In(38)` after the stamp and no host, which `split_line`
+  skips. Feb 29 in a non-leap year leaves Timestamp empty; "Timestamp
+  (as logged)" always keeps the raw stamp. tests/test_secure_log.py,
+  tests/ui/test_secure_queue.py.
 
 - Ragged rows are padded/trimmed to the header width, never dropped, and
   counted — `ingest_csv`'s return dict has a `ragged_rows` count surfaced to
@@ -421,6 +646,36 @@ see [docs/notes/README.md](README.md) for the whole set.
   the focus and the arrow keys can walk it. Only Browse… still reopens it,
   because the folder browser borrows the modal — that round trip is what
   `state` carries.
+- **The table folder chosen at import is one `folder_id`, filed by
+  `Store.file_imported_sources`.** Every import route takes it — the job
+  routes (`/api/ingest/jobs/path`, `/jobs/upload`), the synchronous ones
+  (`/api/ingest/path`, `/json/path`, `/upload`) and the plugin ones — and
+  `_check_import_folder` refuses an id the case doesn't have *before*
+  anything is read (an upload route before its spool copy), so a folder
+  deleted in another window is a 400 the import window can show rather
+  than tables quietly landing somewhere else. The job carries it in its
+  options and the worker files the tables when they finish, with a
+  directory import's `folder_path` reproduced *beneath* it (the chain is
+  found or created under `folder_id`, not at the root). Filing is one
+  locked transaction that checks the folder still exists and falls back
+  to the top level (with a `warn` in the log) if it doesn't: a long
+  import can outlive the folder it was aimed at, and failing a job whose
+  rows are committed — or hanging the mirrored chain off a parent id no
+  longer in `source_folders`, where no sidebar ever shows it — are both
+  worse than a table at the top. For the same reason
+  `_file_job_results_quietly` never fails the job, and it runs on the
+  cancel and error paths too: the worker keeps `results` in the
+  function's own scope so a SQLite/Excel job's finished tables are filed
+  even when a later table fails or the job is cancelled. Only
+  `folder_path` closes the tabs (a subfolder's file in a directory
+  import); a chosen `folder_id` alone leaves them open, since the analyst
+  imported them to look at them. `--folder NAME` on the command line goes
+  through the same method by NAME (`folder_path`, find-or-create,
+  case-insensitive), since a shell has no ids. In the browser the choice
+  is `tableFolderPicker` in importer.js, shared by both windows; "New
+  folder…" makes the folder on Create, not at import, and both windows
+  re-fetch `/api/folders` just before importing (`tableFolderStillThere`)
+  so a deleted folder stops the import with the queue intact.
 - **Raw text is the catch-all importer, and it is a different reader.**
   `Store.ingest_text` (kind `text`): one row per physical line, the whole
   line in the one `Message` column (`TEXT_COLUMN`), no header, nothing
@@ -435,7 +690,7 @@ see [docs/notes/README.md](README.md) for the whole set.
   the `\n` is a CRLF's and comes off; any other is the line's own text.
   The preview splits the same way. `_ingest_kind_for_path`
   (server) and `importKindFor` (client) send any name no built-in claims
-  here — `hostd.log`, `auth.log.1`, an extensionless dump — *after* plugin
+  here — `hostd.log`, `messages.1`, an extensionless dump — *after* plugin
   formats have had their say (`queueItem` / `_assoc_ingest` consult them
   first). `.txt` keeps the delimited path on purpose (KAPE emits
   delimited `.txt`); the CSV preview's **Lines** option forces any file
@@ -670,6 +925,67 @@ see [docs/notes/README.md](README.md) for the whole set.
   in the table list reads as a real empty import. Pinned by
   tests/test_ingest_broken.py.
 
+- **A full disk is said as one, and it reaches the import as half a
+  dozen other errors** (`winnow/diskspace.py`). Reported from the field as
+  an import that "failed silently", and reproduced on a small tmpfs both
+  ways a full disk stops one:
+  - **The temp folder fills while a browser upload is still arriving.**
+    Starlette writes the form's file to a temp file *before the route
+    runs*, and FastAPI answers any failure there with a bare 400 "There
+    was an error parsing the body", the `OSError` only in `__cause__`,
+    and nothing logged. The page showed that in a six-second toast and
+    took the upload's row out of the jobs panel. An upload needs about
+    **twice** the file's size in the temp folder for a moment: Starlette's
+    copy, then the route's own copy into its spool (`_upload_spool`).
+  - **The case's drive fills mid-import.** The commit raises SQLite's
+    "database or disk is full", and the reader's wrapper prefixed it with
+    the line it had got to ("Line 40,001: …"), which is a batch past the
+    commit that failed and reads as if that line were the problem. The
+    partial table it kept was not even listed until something refreshed
+    the sidebar: the jobs poll only reloaded the list for a `done` job
+    (it reloads after a failed one too now, which still matters for the
+    tables a multi-table job finished).
+
+  So every reader's error wrapper (`ingest_csv`, `ingest_text`,
+  `_ingest_planned_lines`, `ingest_json`, `ingest_rows` and `_kept_error`
+  for the rest) asks `diskspace.stopped_error(e, total)` first, which
+  returns a `DiskFullError` or None for any other error, so their own
+  messages are untouched. **A full disk keeps nothing**, unlike every
+  other mid-file failure (the keep-what-committed entry above): each
+  reader ends in `Store._settle_failed_ingest`, which drops the table it
+  was writing and sets the error's `kept` to 0. Kept, the partial table
+  sat in the list looking like a complete import, and the analyst had to
+  find and delete it before importing the file again in full, which they
+  must do anyway; the analyst who reported this asked for it gone. The
+  drop writes to the full disk too (WAL pages for sqlite_master and the
+  freelist), so it can fail: then the rows stay, `kept` still counts
+  them, the message says they "were left in a partial table that could
+  not be removed", and the failed drop is logged as a warning. On a full
+  tmpfs it went through. A multi-table job keeps the tables it finished,
+  which are whole. The job worker says it at two lengths. `job.error` is
+  **one line**, `diskspace.brief`: the drive with the least room of those
+  the import writes to (`Store.storage_places`: the case's folder and the
+  temp folder; a drive letter on Windows, the mount point elsewhere) and
+  what became of the import — "Out of disk space on D: (0 B free).
+  Nothing was imported." The log gets `diskspace.message`: every
+  drive with the folders on it, what to do, and the raw error. The first
+  version put the log's account in the panel row and the toast, and the
+  analyst who asked for it found it too chatty to read there; the toast
+  for a row that stays in the panel now says only "out of disk space"
+  (`failureReason` in jobs.js). The worker also sets `job.error_kind =
+  "disk_full"`, which the jobs panel's badge reads ("out of space").
+  `is_disk_full` walks the exception chain (`__cause__`,
+  else `__context__` unless suppressed) and believes only ENOSPC/EDQUOT,
+  Windows' two disk-full codes and SQLITE_FULL — never "disk I/O error",
+  since telling an analyst to free space on a failing drive sends them
+  the wrong way. The search index and the import's own indexes fail the
+  same way after the rows are in: those log one **error** (the Case ▾
+  badge) rather than a warning per column. The HTTP half (the 507, and
+  which HTTPExceptions get rewritten) is in [server.md](server.md); a
+  failed upload keeping its row is `failedUploadRow` in jobs.js. Pinned by
+  tests/test_disk_full.py and tests/ui/test_disk_full_ui.py, against a
+  faked disk: CI cannot mount a filesystem small enough to fill.
+
 - **A source's row count is final before its columns are.** Each batch
   commits `sources.row_count` with its rows, so the count a source list
   reads grows while the file is read. The typed column list is the import's last write
@@ -728,6 +1044,42 @@ see [docs/notes/README.md](README.md) for the whole set.
   (`file.filename`, `body.path`), because a preview that sniffed without
   the name would show a table the import then would not build.
   tests/test_tsv_delimiter.py.
+
+- **A typed delimiter longer than one character is split as written, not
+  by csv** (`check_delimiter`, `_LiteralRows`, `_delimited_rows`). The
+  import window's **Custom** (and folder import's *Split other text on*)
+  takes any text, for the log no reader claims whose fields are set off
+  by `" | "`, `" - "` or `"::"`. csv takes exactly one character, so one
+  character still goes to csv — quotes group a field, which is what makes
+  a space work on an access log's `"GET / HTTP/1.1"` — and anything
+  longer goes to `_LiteralRows`, which is three deliberate differences:
+
+  - **Quotes are ordinary characters.** A log line carries a lone `"`
+    routinely (a failed password for `"admin`), and in csv that opens a
+    field that swallows every line up to the next quote (see the
+    unbalanced-quote entry below). A literal split can't do that.
+  - **A line ends at `\n` alone**, as raw text's does (`_text_line`; the
+    file is opened with `newline="\n"` when the delimiter is longer than
+    one character, `""` otherwise). A `\r` in a logged value forged a row
+    in raw text once; a log split on a delimiter is the same evidence.
+  - **A longer line keeps its extra fields in its last column** (`fit`,
+    told the width once the header or first row is read, then
+    `str.split(delim, width - 1)`). csv's ragged rows are trimmed to the
+    first row's width, and a log's last field — the message — is exactly
+    the one that holds the delimiter by accident, so trimming would cut
+    evidence off. A shorter line is padded and counted ragged, as csv's.
+
+  Both `ingest_csv` and `preview_csv_text` go through `_delimited_rows`,
+  so the preview is the table the import builds. A delimiter neither
+  reader could split on is refused in words before anything is made —
+  empty, holding a line break (csv refuses those, and a line is what's
+  being split), the double quote alone (csv's quote character), and NUL
+  or the two noncharacters `_csv_rows` uses to carry NULs past 3.10's
+  parser. The job routes check it in `_ingest_job_options`, so a bad one
+  is a 400 the window shows rather than a job that starts and fails.
+  `sources.ingest` records the delimiter used, so a session re-import
+  splits the same way. tests/test_custom_delimiter.py,
+  tests/ui/test_custom_delimiter_ui.py.
 
 - **UTF-16 is a routine input, not an edge case.** Windows PowerShell
   5.1's `Out-File`/`>` write UTF-16LE by default. Decoded as

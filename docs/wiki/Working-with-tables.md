@@ -35,7 +35,7 @@ With a tab or a sidebar row focused, the keyboard's menu key or `Shift+F10` open
 
 Any page tab can go in a window of its own: SQL, Timeline, Notes, Watchlist, a plugin's tab such as the Pivot, or a pinned dashboard. That puts the page beside the table it is about, rather than taking turns with it. Right-click the page's tab and pick **Open in its own window**, or click ⧉ on its row in the sidebar's **Pages**. With **Pages as a dropdown** on ([Settings](Settings-and-shortcuts.md#pages-as-a-dropdown)) there are no page tabs, so right-click the page in the **Pages ▾** list instead, or the **Pages ▾** button itself while that page is showing. If nothing opens, the browser blocked it: allow pop-ups for Winnow and try again. The same menu has **Close this tab** (**Unpin this board** on a dashboard), which does what ✕ on the page's sidebar row does.
 
-The new window shows that page and nothing else. Its bar names the page and the case, and **⇤ Back to main window** closes it and puts the page back as a tab. Closing the window with its own ✕ does the same.
+The new window shows that page and nothing else. Its bar names the page and the case, and **⇤ Back to main window** closes it and puts the page back as a tab. Closing the window with its own ✕ does the same. It opens straight away even while a dashboard or a long query is still running in the main window.
 
 While a page is in its own window:
 
@@ -51,6 +51,8 @@ Each page opens where its window was last, at the size you left it. The keys tha
 
 Folders are labels for keeping a large case tidy. Click 🗀+ at the top of the sidebar to create one, or ＋ on a folder to create a folder inside it. To put a table in a folder, drag it onto the folder, or click the 🗀 on its row and choose the folder (or **＋ New folder…**). **↥ Remove from folder** in the same menu, or dragging the table onto **drop here to remove from folder**, takes it back out.
 
+To file tables as you import them, choose the folder under **Table folder** in the Import window or in **Import a folder** (see [Choosing a table folder](Cases-and-importing.md#choosing-a-table-folder)).
+
 Click a folder's name to collapse or expand it, and double-click it to rename it. ▲/▼ reorder folders. ✕ deletes a folder: its tables and subfolders move up a level, and no table is deleted.
 
 ### Renaming a table
@@ -61,7 +63,7 @@ A table is named after its file. To give it a clearer name, right-click its tab 
 
 Press `t`, or choose **Case ▾ → Tables…**, to see every table in the case, open or closed. It is laid out like the table menu: its sections are listed down the left, each with a line saying what is in it, and the one you pick fills the right. Along the bottom are **Import…** and **Copy table definitions**, which copies every table's columns as SQL, for help writing a query in the [SQL pane](SQL-pane.md).
 
-**Every table** lists the tables with their row count and the number of tagged rows and notes; a dash means none. Type in **Filter tables…** to narrow the list, and click a column heading to sort by it. **Folders** groups the tables the way the sidebar files them, and **Kinds** groups them by their set of columns, so every host's EvtxECmd output is together. A kind held by more than one table has a **Merge…** button, which opens the merge builder with those tables ticked.
+**Every table** lists the tables with their row count, the number of tagged rows and notes (a dash means none), and **Imported**, the date and time each table was imported, to the minute. Hover over the time to see it to the second. For a merge the time is when it was made, and for a table saved from a view or a SQL query it is when it was saved. Type in **Filter tables…** to narrow the list, and click a column heading to sort by it: **Imported** puts the most recently imported first. Sorting orders the tables within each folder or kind. **Folders** groups the tables the way the sidebar files them, and **Kinds** groups them by their set of columns, so every host's EvtxECmd output is together. A kind held by more than one table has a **Merge…** button, which opens the merge builder with those tables ticked.
 
 The tick on each row is whether the table is open as a tab: tick it to open the table without leaving the manager, untick it to close the tab. Closing a table, here or with the ✕ on its tab, only hides it; it stays in the case. Click a table's name to go to it. The **⋯** at the end of each row is the table's right-click menu (see [Right-clicking a table](#right-clicking-a-table)). Under the list, **Open all tagged** opens every closed table with tagged rows, and **Close all tabs** closes every tab.
 
@@ -71,16 +73,16 @@ The tick on each row is whether the table is open as a tab: tick it to open the 
 
 **Indexes** shows both kinds of index a case builds on its own. A table's search index says **index ready**, **indexing…** or **not indexed**. Until it is ready, Contains and Advanced searches on that table scan every row instead: the results are the same, only slower (see [The search index and slow searches](Filtering-and-searching.md#the-search-index-and-slow-searches)). **Build** starts a table's search index now, in the background, rather than on the first search that needs it, and **Build *N* missing search indexes** does it for every table without one. If Winnow is running on a Python whose SQLite is older than 3.45, there is no search index, and the pane says so.
 
-Filtering, grouping or opening the value picker on a column builds a small filter index for that column in the background, and sorting by a column builds a sort index for it. Two are built as part of the import instead, so they are ready before the first click: a sort index on the table's first date and time column, which is usually the first thing a timeline is sorted by, and, for an EvtxECmd event log, a filter index on EventId, because the KAPE dashboard and lateral movement filter on it in nearly every query. Each adds a few seconds to the import of a large log and saves more than that the first time it is used. They are listed beside each table, and ✕ drops one if they take up too much space; **Drop all filter indexes** drops every one, after asking. Dropping one costs nothing but a slower first filter on that column next time.
+Filtering, grouping or opening the value picker on a column builds a small filter index for that column in the background, and sorting by a column builds a sort index for it. Two are built as part of the import instead, so they are ready before the first click: a sort index on the table's first date and time column, which is usually the first thing a timeline is sorted by (unless its dates are written US-style, day first with dashes or with a month name, which sort by time rather than from an index), and, for an EvtxECmd event log, a filter index on EventId, because the KAPE dashboard and lateral movement filter on it in nearly every query. Each adds a few seconds to the import of a large log and saves more than that the first time it is used. They are listed beside each table, and ✕ drops one if they take up too much space; **Drop all filter indexes** drops every one, after asking. Dropping one costs nothing but a slower first filter on that column next time.
 
 ## The table menu
 
-Press `C` to open the table menu, or right-click a tab or a table in the sidebar and choose **Columns…**. Its sections are listed down the left, each with a line saying what is set in it, and the one you pick fills the right. Up and Down move between them. Along the bottom, under every section, are **Tables manager…**, **Reset view** (clears filters, search, tag filter and grouping and restores the default sort; the column layout and the timeframe stay) and **Close this tab**.
+Press `C` to open the table menu, or right-click a tab or a table in the sidebar and choose **Columns…**. Its sections are listed down the left, each with a line saying what is set in it, and the one you pick fills the right. Up and Down move between them. Along the bottom, under every section, are **Tables manager…** and **Reset view** (clears filters, search, tag filter and grouping and restores the default sort; the column layout and the timeframe stay). The bottom-right corner is left empty, so a click meant to put the menu away can't close the tab; use **Close** at the top right for that.
 
-- **Show, hide & order**: show, hide, pin and reorder columns (see below), **Hide empty rows** and **Hide duplicate rows**, plus **Add derived column…** (see [Derived columns](Derived-columns.md)) and **Pin to sidebar**, which keeps this column list on screen (see [The column list in the sidebar](#the-column-list-in-the-sidebar)).
+- **Show, hide & order**: show, hide, pin and reorder columns (see below), including **Show all** and **Hide all**, **Hide empty rows** and **Hide duplicate rows**, plus **Add derived column…** (see [Derived columns](Derived-columns.md)) and **Pin to sidebar**, which keeps this column list on screen (see [The column list in the sidebar](#the-column-list-in-the-sidebar)).
+- **Save & copy layout**: reuse a column arrangement, in either direction (see [Layouts](#layouts)).
 - **Value dropdowns**: when the ▾ value picker appears on this table's filter boxes, for the table and for each column (see [Filtering and searching](Filtering-and-searching.md#the-value-picker)).
-- **Layout**: put the default layout for these columns, or another table's layout, on this table, and save this table's layout as the default (see [Layouts](#layouts)).
-- **Name & merge**: how many rows, columns, tagged rows and notes the table has, where it was imported from, its nickname, the name of its set of columns, and its merges. The two names are saved when you press Enter or leave the box; Escape takes back what you typed. **Merge with other tables…** (on a merge, **Edit merge…**; see [Merging tables](#merging-tables)) sits beside the tables that share columns with this one, best fit first.
+- **Name & merge**: how many rows, columns, tagged rows and notes the table has, where it was imported from, its nickname, the name of its set of columns, closing its tab, and its merges. The two names are saved when you press Enter or leave the box; Escape takes back what you typed. **Merge with other tables…** (on a merge, **Edit merge…**; see [Merging tables](#merging-tables)) sits beside the tables that share columns with this one, best fit first. **Close this tab**, under **Tab**, closes the table's tab the same as its ✕: the table stays in the case with its tags, notes and column layout, and its filters, search and sort start over when you reopen it.
 
 In a narrow window the sections go across the top instead.
 
@@ -88,7 +90,7 @@ In a narrow window the sections go across the top instead.
 
 ### Showing and hiding columns
 
-In the table menu's **Columns** list, untick a column to hide it and tick it to show it again. **Filter columns…** finds a column by name in a wide table. **Show all** brings every hidden column back. **Hide empty columns** hides every column that has no value in the first 2,000 rows of the current view, so a column whose values only appear further down can be hidden by it.
+In the table menu's **Columns** list, untick a column to hide it and tick it to show it again. **Filter columns…** finds a column by name in a wide table. **Show all** brings every hidden column back. **Hide all** does the opposite: it unticks every column, so on a wide table you can tick back only the few you want instead of unticking the rest one at a time. The columns stay in the list, under **Shown** too, so you can tick them straight from there, and the grid shows no columns until you do. A message at the bottom of the window offers **Undo**, which puts back the columns that were shown before (not every column), in case you clicked it by mistake. A column you have grouped by stays as it is and comes back when you ungroup. **Hide empty columns** hides every column that has no value in the first 2,000 rows of the current view, so a column whose values only appear further down can be hidden by it.
 
 **All** and **Shown**, beside **Filter columns…**, choose what the list holds. **All** lists every column, ticked or not. **Shown** lists only the ticked columns, the ones the grid shows, which helps on a wide table where you have hidden most of the columns and want to reorder, pin or untick the rest. The hidden columns stay in the table and are only left out of the list. Under the list, a line such as "26 hidden columns not listed" says how many are left out, and **List all columns** beside it switches back to **All**. If you type a name that only hidden columns match, that line counts them ("2 hidden columns match …") so you can list them and tick the one you want. A column you untick while **Shown** is picked stays in the list until you type in the filter box, switch, or reopen the menu, so a misclick can be ticked straight back. The choice is remembered in this browser and applies to every table.
 
@@ -98,13 +100,13 @@ A hidden datetime column is also left out of the [histogram](Filtering-and-searc
 
 To keep the column list on screen beside the grid instead of opening the table menu each time, pin it to the sidebar. Click the column button (three bars) at the top of the sidebar, beside 🗀+, or click **Pin to sidebar** under the table menu's **Columns** list, which closes the table menu and puts the list at the bottom of the sidebar. If the sidebar was hidden, pinning the list shows it. Pinning also has a shortcut with no key by default, which you can give one in [Settings and shortcuts](Settings-and-shortcuts.md).
 
-The pinned list always shows the columns of the table you are looking at, and changes when you switch tabs. On a page such as SQL or the Timeline it says that the columns appear when you go back to a table.
+The pinned list always shows the columns of the table you are looking at, and changes when you switch tabs. On a page such as SQL or the Timeline it says that the columns appear when you go back to a table. When no table is open, because you closed the last tab, closed every tab, removed the table you were looking at or opened a case with no tables open, it says **Open a table to list its columns here.** and lists the next table you open.
 
 - **Filter columns…** narrows the list to the columns whose names contain what you type. What you typed stays when you tick a column, pin one, move one or switch to another table.
 - Tick a column to show it in the grid and untick it to hide it. The count beside **Columns** says how many of the table's columns are shown, for example "12 of 27".
 - **All** and **Shown** work as they do in the table menu, and it is the same setting: picking one in either place changes both.
 - Drag a row up or down to reorder the columns. Pointing at a row shows **pin**, ⤒ and ⤓, which pin the column or send it to the start or end. A pinned column shows **pinned** all the time.
-- **Show all** at the bottom shows every column. **⋯** at the top opens the table menu, for value dropdowns, layouts and the rest. **✕** unpins the list.
+- **Show all** at the bottom shows every column, and **Hide all** beside it hides every column, as in the table menu, with the same **Undo**. **⋯** at the top opens the table menu, for value dropdowns, layouts and the rest. **✕** unpins the list.
 
 Changes made anywhere else, such as dragging a header, Alt-clicking it to pin it or unticking a column in the table menu, show in the pinned list at once. The list changes the table's layout just as the table menu does, so it is saved with the table and works the same on a merge.
 
@@ -119,7 +121,8 @@ Drag the line between the table list and the column list to give either more of 
 - Only the columns you can see are compared. Hidden columns are ignored, so to collapse copies that differ only in a column such as **SourceFile**, or a merge's **From table** column, hide that column. Hiding or showing a column while the toggle is on changes which rows count as duplicates, and the grid updates. A column you have grouped by is still compared.
 - Two values match when their text is exactly the same, case included, as with the `=` filter. An empty cell matches any other empty cell.
 - The row kept from each set is the first by **Line**, whatever the sort. In a merge it is the row from the table listed first in the merge, then the first by Line.
-- Duplicates are looked for among the rows your other filters, search, tag filter and timeframe leave.
+- Duplicates are looked for among the rows your other filters, search and timeframe leave.
+- The tag filter then looks at the rows that are kept, which are the rows you see and tag. So once you tag a row, its hidden copies stay hidden under **No tags** or a tag you exclude, and a tag filter only ever narrows what is on screen. Tags on a hidden copy don't count: if you tagged a copy while duplicates were showing, turn the toggle off to find it under that tag.
 - It is remembered for the table, and the line beside the toolbar says **duplicates hidden** while it is on. **Clear filters** and **Reset view** leave it on.
 
 Everything that reads the view sees only the rows kept: the row count, grouping, the histogram, **Stack values**, **This view** in the value picker, tagging the whole view and **Current view** exports. Tags and notes on the hidden copies stay where they are. Nothing is deleted. To keep the deduplicated rows as a table of their own, turn the toggle on and use [Saving a view as a table](#saving-a-view-as-a-table).
@@ -140,19 +143,29 @@ A pinned column stays visible while you scroll sideways. Alt-click a header to p
 
 Drag the right edge of a header to resize a column, and double-click the edge to fit the column to its contents. Press `=` to fit every column, and `0` to reset every width to its default.
 
+A datetime column is fitted to its values as they are shown, in its [timestamp display](#timestamp-display) format, not as the file stores them, so a value that a format makes longer (`6/3/2026 1:02:03` shown as `2026-06-03 01:02:03`) still fits with its seconds.
+
 Fitting is capped so that a single long value, such as a base64 command line, can't make a column enormous. The cap is set in **Settings → Grid & layout → Autofit column width limit** (900 pixels by default, or no limit). A column whose header needs more room than the cap still gets room for its name. A table with only one column, such as a log imported one line per row, fills the grid's width.
 
 ### Timestamp display
 
-Right-click a datetime column's header to choose how its values are shown, for example **As stored**, **YYYY-MM-DD HH:MM:SS** or **MM/DD/YYYY HH:MM:SS**. This is display only: filters and exports always use the text the file came with, although copying from the grid gives the value as displayed. A format picked on a column beats the case's default in **Case ▾ → Case settings…**, which beats the machine-wide one in **Settings → Timestamps**.
+Right-click a datetime column's header to choose how its values are shown, for example **As stored**, **YYYY-MM-DD HH:MM:SS**, **MM/DD/YYYY HH:MM:SS** or **DD-MM-YYYY HH:MM:SS**. This is display only: filters and exports always use the text the file came with, although copying from the grid gives the value as displayed. A format picked on a column beats the case's default in **Case ▾ → Case settings…**, which beats the machine-wide one in **Settings → Timestamps**.
+
+Plugins show timestamps in the case's format too, rather than the way the file wrote them: the Pivot's row and column labels, its **Min** and **Max**, the First/Last preview, and the Top values panel, which also follows a format picked on its column (see [Plugins](Plugins.md)). Changing the format redraws them.
+
+The time of day is read whatever separates it from the date: a space or a `T`, several spaces, `@`, `at`, a dash with spaces around it (`2026-06-23 - 13:05:01`) or a comma, as in `June 23, 2026 at 5:11:22 PM`. A one-digit hour (`2026-06-23 9:05:01`) is read too. A value with a date and no time, such as `2026-06-23`, shows `00:00:00` in a format with a time.
+
+Picking a format that needs more room than the column has widens the column so the whole value shows. Picking one never makes a column narrower, so a width you set that still fits stays as it is. After changing the case or machine-wide format, press `=` to refit columns you've already sized.
 
 The same right-click menu has **Stack values (rarest first)…** (see [Filtering and searching](Filtering-and-searching.md#stacking-a-column)), **Copy unique values** (see [Copying](#copying)) and **Derive a column from this…**.
 
 ### Layouts
 
-Column order, visibility, widths, pins and timestamp formats are saved with the table in the case file. To reuse an arrangement for every table with the same column names, including in other cases, open the table menu's **Layout** section and choose **Save this layout as the default**, or press `L`. A table with that set of columns and no layout of its own then opens with that arrangement.
+Column order, visibility, widths, pins and timestamp formats are saved with the table in the case file. To reuse an arrangement for every table with the same column names, including in other cases, open the table menu's **Save & copy layout** section and choose **Save this table's layout as the default**, or press `L`. A table with that set of columns and no layout of its own then opens with that arrangement.
 
-A table that already has a layout keeps it, and so does **Reset view**. To put another arrangement on it, open the **Layout** section. **Take the layout from** chooses where it comes from: the default saved for these columns, which it starts on when there is one, or any other table in the case that shares a column with this one (tables with the same columns first, then the rest by how many columns they share). Below it, **Columns after applying** shows the columns as they would be, with each one that would change marked (shown, hidden, pinned, unpinned, moved or width) and a count. **Apply layout** puts it on the table, and **Undo** in the message that follows puts the previous layout back.
+The section has a part for each direction. **Default for …**, at the top, is about the saved default: it says whether this table matches it, and its button saves this table's layout as the default (**Replace the default with this table's layout** once one is saved). **Copy a layout onto this table**, below, is the other way round: it changes this table and leaves the default alone.
+
+A table that already has a layout keeps it, and so does **Reset view**. To put another arrangement on it, use **Copy a layout onto this table**. **Showing** starts on **This table, as it is now**, and the list under it is this table's own columns in their order, with **hidden** and **pinned** beside the ones that are. To copy a layout, pick where it comes from in the same list: under **Copy the default**, the default saved for these columns, or under **Copy from a table with the same columns** and **Copy from a table with some of these columns**, any other table in the case that shares a column with this one (ordered by how many columns they share). The line under it then counts what copying would change and by what, such as "Copying it changes 14 of 27 columns: 9 hidden, 5 moved, 1 pinned". **What changes** lists only those columns, each saying what happens to it (**gets hidden**, **gets shown**, **gets pinned**, **gets unpinned**, **moves to 3rd**, **width changes**); **All columns** lists every column in the order applying would leave them, with **hidden** and **pinned** in grey beside the columns that stay that way. **Apply to this table** puts the layout on, and **Undo** in the message that follows puts the previous layout back.
 
 From the default, the imported columns take the saved order, visibility, widths, pins and formats, and derived columns keep their own settings and sit beside the columns they came from. From another table, the columns both tables have take that table's order, visibility, widths, pins and formats. A column only this table has keeps its own settings and stays after the column it follows now, so an extra column in a newer export of the same log stays where it was. Applying the default also has a shortcut with no key by default, which you can give one in [Settings and shortcuts](Settings-and-shortcuts.md).
 
@@ -164,9 +177,11 @@ A table opens sorted by its first datetime column, ascending, if it has one. Cli
 
 How a column sorts depends on its type:
 
-- Number columns sort by value. Cells that aren't numbers sort before every number in ascending order.
+- Number columns sort by value, so `9` comes before `10` and `1048576`. Cells that aren't numbers (`-`, `N/A`, blank) sort before every number in ascending order. Which columns are number columns is decided at import; see [Numbers, dates and text](Filtering-and-searching.md#numbers-dates-and-text).
 - Text columns sort alphabetically, ignoring case for A–Z only.
-- Datetime columns sort as text. That is chronological for timestamps like `2024-01-05 13:22:01`, but not for US-style dates, which sort character by character: `1/13/2024` comes before `1/2/2024`. Make a derived datetime column from such a column to get a chronological sort; see [Derived columns](Derived-columns.md).
+- Datetime columns sort chronologically, whichever way the file wrote the time: `2024-01-05 13:22:01`, US-style `1/5/2024 1:22:01 PM`, day first with dashes, `05-01-2024 13:22:01`, or with a month name, `Jan 5 2024 13:22:01`. Changing a column's display format changes how it looks, not how it sorts. Rows in the same second are ordered by their fraction of a second. Cells that aren't timestamps (`N/A`, blank) sort before every timestamp in ascending order, as non-numbers do in a number column.
+
+    An ISO-style column (`2024-01-05 …`) sorts from an index, which stays fast on millions of rows, unless some of its hours are written with one digit (`2024-01-05 9:05:01`). Any other shape is read and put in time order on every sort, which takes a couple of seconds per million rows; a filtered view only pays for the rows it shows. If you sort a very large US-dated table often, a [derived datetime column](Derived-columns.md) made from it sorts as fast as an ISO one.
 
 ## The detail pane
 
@@ -257,9 +272,9 @@ Columns are matched by name. The order doesn't matter, and case is ignored for A
 
 - **Keep every column** shows every column any of the tables has. A column only some tables have is empty in the rows from the others, and its header in the grid has a mark you can hover over to see which tables have it.
 - **Only shared columns** shows just the columns every table has.
-- The **From table** column shows which table each row came from, by its nickname if it has one. You can filter, sort and group by it like any other column.
+- The **From table** column shows which table each row came from, by its nickname if it has one. You can filter, sort and group by it like any other column, and include it in a [Row as JSON](Derived-columns.md#combining-columns) derived column.
 
-Only the columns the tables were imported with are compared. A derived column appears in a merge when every table in it has one of that name. To add one to a merge, its input column has to be in every table.
+Only the columns the tables were imported with decide how the tables are grouped and how well they fit. [Derived columns](Derived-columns.md) come along like the others: **Keep every column** shows a column derived on any of the tables, empty in the rows of the others, and **Only shared columns** shows one only when every table has a derived column of that name. The preview's **Columns** tab marks each one **DERIVED**. You can also add one to a merge from any of its columns, including one only some of its tables have: the tables without it read it as empty (see [Derived columns on merged tables](Derived-columns.md#derived-columns-on-merged-tables)).
 
 To change a merge, right-click it and choose **Edit merge…**, or use **Edit merge…** in the **This table** section of the table menu. You can add or remove tables, switch between every column and shared columns, turn the From table column on or off, and rename it. The merge keeps its tab and layout.
 
@@ -296,7 +311,7 @@ Remove a saved table from the Tables manager like any other.
 | `C` | Table menu |
 | `d` | Open or close the detail pane |
 | `=` / `0` | Fit every column / reset every width |
-| `L` | Save this layout as the default for these columns |
+| `L` | Save this table's layout as the default for these columns |
 | `x` / `X` | Remove grouping / turn grouping off and on |
 | `Ctrl+A` | Pick every row in the view |
 | `Ctrl+C` / `Ctrl+Shift+C` | Copy / copy with headers |

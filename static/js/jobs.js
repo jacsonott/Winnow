@@ -96,7 +96,6 @@ export function uploadWithProgress(url, fd, name) {
       try { body = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status >= 200 && xhr.status < 300) { startJobsPoll(); resolve(body); }
       else {
-        renderJobsPanel();
         const detail = body && body.detail;
         const err = new Error((typeof detail === 'string' ? detail : detail && detail.message) || xhr.statusText);
         err.status = xhr.status;
@@ -107,10 +106,16 @@ export function uploadWithProgress(url, fd, name) {
         if (caseRefused(err, sentCase) && err.aborted) {
           err.message = 'this window opened another case before it finished uploading, so it was not imported';
         }
+        failedUploadRow(name, err);
         reject(err);
       }
     };
-    xhr.onerror = () => { activeUploads.delete(id); renderJobsPanel(); reject(new Error('Upload failed — is the server still up?')); };
+    xhr.onerror = () => {
+      activeUploads.delete(id);
+      const err = new Error('Upload failed — is the server still up?');
+      failedUploadRow(name, err);
+      reject(err);
+    };
     xhr.onabort = () => {
       activeUploads.delete(id);
       renderJobsPanel();
@@ -124,6 +129,32 @@ export function uploadWithProgress(url, fd, name) {
   });
 }
 
+
+/* HTTP 507: the server ran out of disk space (server.py's full-disk
+   handlers). Its message is one line: the drive and what was kept. */
+export const DISK_FULL_STATUS = 507;
+
+/* What a failure's toast says after "Import failed for x: ", for an
+   import or upload whose row stays in the panel. A full disk is said in
+   four words there: the row beside it has the drive and what was kept,
+   and the same line twice was more than anyone reads in a corner. */
+export function failureReason(message, diskFull) {
+  return diskFull ? 'out of disk space' : message;
+}
+
+/* A failed upload stays in the panel as an error row until dismissed, the
+   way a failed import job's row does. It used to leave only a toast, gone
+   in six seconds — and when the temp folder filled while the file was
+   still arriving, that toast said "There was an error parsing the body".
+   An analyst who looked away saw the upload row vanish and no table
+   arrive: an import that had failed silently. Not for a cancel, which is
+   the analyst's own doing and says so where they did it. */
+function failedUploadRow(name, err) {
+  const diskFull = err.status === DISK_FULL_STATUS;
+  createNotice('upload', { title: name, detail: err.message }).fail({
+    phase: diskFull ? 'out of space' : 'upload failed',
+  });
+}
 
 /* A short list of operations still running, for the shutdown guard — empty
    when the server is idle. Reads the same live state the corner panel does
@@ -268,12 +299,22 @@ export async function pollJobs() {
       // Login records: a tail too short for a whole record (a write cut
       // off by a crash) is left out, never padded into a row.
       const torn = (j.result || []).reduce((a, r) => a + (r.torn_bytes || 0), 0);
-      const warn = ragged || badRecs || suspect || clashes || cp1252 || recoded || undecodable || torn;
+      // Body files: a line that isn't one is kept whole in Unparsed line;
+      // a secure log keeps a line with no syslog header whole in Message.
+      const unparsed = (j.result || []).reduce((a, r) => a + (r.unparsed_lines || 0), 0);
+      const unparsedWhere = j.kind === 'secure' ? 'not a syslog line, kept whole in Message'
+        : 'not a body file line, kept in Unparsed line';
+      // A secure log's stamps carry no year: say which one the first line
+      // got from the file's date, since it is an inference.
+      const guessed = (j.result || []).find((r) => r.year_from === 'modified');
+      const warn = ragged || badRecs || suspect || clashes || cp1252 || recoded || undecodable || torn || unparsed;
       toast(`${j.name}: ${total.toLocaleString()} rows imported`
         + (ragged ? ` · ${ragged.toLocaleString()} ragged rows padded/trimmed` : '')
         + (badRecs ? ` · ${badRecs.toLocaleString()} unreadable record${badRecs === 1 ? '' : 's'} skipped` : '')
         + (undecodable ? ` · ${undecodable.toLocaleString()} text value${undecodable === 1 ? ' was' : 's were'} not valid UTF-8 (shown with \ufffd)` : '')
         + (torn ? ` · the last ${torn.toLocaleString()} byte${torn === 1 ? ' was' : 's were'} not a whole login record and ${torn === 1 ? 'was' : 'were'} left out` : '')
+        + (unparsed ? ` · ${unparsed.toLocaleString()} line${unparsed === 1 ? ' was' : 's were'} ${unparsedWhere}` : '')
+        + (guessed ? ` · no year in its stamps, so the first line was dated ${guessed.syslog_year} from the file’s modified date` : '')
         // Many-newline fields are the signature of an unbalanced quote
         // swallowing the lines after it — a warning, not a verdict.
         + (suspect ? ` · ${suspect.toLocaleString()} row${suspect === 1 ? '' : 's'} with very long multi-line fields — check for a stray quote if the row count looks low` : '')
@@ -291,7 +332,7 @@ export async function pollJobs() {
       // tab and the rail reflect it.
       scanWatchlistForSources(j.source_ids || []);
     } else if (j.status === 'error') {
-      toast(`Import failed for ${j.name}: ${j.error}`, 8000);
+      toast(`Import failed for ${j.name}: ${failureReason(j.error, j.error_kind === 'disk_full')}`, 8000);
     } else {
       toast(`Import of ${j.name} cancelled`, 3000);
       setTimeout(() => { dismissedJobs.add(j.job_id); renderJobsPanel(); }, 8000);
@@ -310,7 +351,13 @@ export async function pollJobs() {
         // A derive that failed or was cancelled has changed the table too:
         // its column was removed, put back as it was, or marked failed
         // with its values cleared (Store._fail_derive_backfill).
-        || j.kind === 'derive')) {
+        || j.kind === 'derive'
+        // And an import that failed part way has changed the list too: a
+        // multi-table one keeps the tables it finished, a bad line keeps
+        // the rows before it, and a full disk takes away the table it was
+        // writing. None of it showed until something else refreshed the
+        // list, long after the message had gone.
+        || j.status === 'error')) {
       // navigate:false — a finished import refreshes the tab strip, the
       // sidebar and the dashboards, but never takes the analyst somewhere
       // they didn't ask to go (see loadSources). The setting above is the
@@ -433,6 +480,11 @@ export function jobDoneDetail(j) {
    in (#528). The phase is also the badge's class, so these two words
    are the only ones a running job's badge can carry. */
 export function runningJobPhase(j) {
+  // A gzipped file is decompressed before anything is parsed, which on a
+  // multi-GB .gz is minutes with no rows yet: the bar is the compressed
+  // bytes read, and the phase says so rather than showing "importing"
+  // over a row count that hasn't moved (Store.start_ingest_job).
+  if (j.decompressing) return 'decompressing';
   return j.kind === 'derive' ? 'deriving' : 'importing';
 }
 
@@ -507,7 +559,10 @@ export function renderJobsPanel() {
   }
   for (const j of finished) {
     panel.append(jobPanelRow({
-      label: j.name, phase: j.status, done: true,
+      label: j.name, done: true,
+      // The badge says why when the disk filled: "error" over a message
+      // that starts "Out of disk space" buries the one thing to act on.
+      phase: j.error_kind === 'disk_full' ? 'out of space' : j.status, cls: j.status,
       detail: j.status === 'done' ? jobDoneDetail(j) : (j.error || ''),
       onDismiss: () => { dismissedJobs.add(j.job_id); renderJobsPanel(); },
     }));

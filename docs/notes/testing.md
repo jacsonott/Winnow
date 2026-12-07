@@ -25,6 +25,53 @@ search-all's per-term breakdown, session import's tag-remap-by-name, CSV
 formula-injection prefixing not touching the stored value, and so on. `test_api_routes.py` covers the HTTP
 layer itself (the CSRF header gate, request parsing, 400-vs-500) rather
 than re-testing logic the `Store`-level tests already cover directly.
+`test_timestamp_sort.py` holds a recognized datetime column to time order
+in each shape the import types as datetime (US dates, month names), to
+the order its derived twin sorts in, and across a merge of an ISO table
+and a US one, filtered and not and in the merge's SQL pane query; and
+holds an ISO column to the plain text
+sort its import index serves, since that is the fast path the change
+must not cost.
+`test_timestamp_separators.py` holds TS_NORMALIZE, DAY_BUCKET and
+`parse_datetime_lenient` to the time after every separator a tool writes
+between date and time ("@", "at", " - ", a comma, extra spaces, a
+non-breaking space, a one-digit hour), and the near misses
+("2026-06-23 -05:00") to their date alone; then sort, the timeframe
+filter and the histogram on such a column. Its browser half,
+`tests/ui/test_timestamp_time_of_day.py`, reads the painted cells
+(00:00:00 on every row was the report) and runs one corpus through
+`parseTimestamp` and `_ts_normalize` side by side.
+`test_timestamp_dmy.py` does the same for the day-first dashed shape
+(dd-mm-yyyy): import typing, TS_NORMALIZE and DAY_BUCKET, the near misses
+(day 32, month 13, a month-first column written with dashes), sort,
+timeframe, histogram, the `dmy_datetime` derived op, and that tsformat.js's
+`TS_FORMATS` and `workspace.AppSettings.TS_FORMATS` list the same display
+formats. `tests/ui/test_timestamp_dmy_ui.py` is its browser half: the grid's
+first row, `parseTimestamp` against `_ts_normalize`, and the case set to
+DD-MM-YYYY HH:MM:SS.
+`test_derived_subsecond.py` holds what a converted timestamp column says
+about its fraction of a second (`subsecond`): epochs in each unit, a
+seconds column with a fraction on some rows, FILETIME's `.000000`, a text
+op (none), a re-derive, a merge of a seconds member and a milliseconds
+one, the open-time pass over a case from before the column existed, a
+copy to another case, and the SQLite import's Chrome-time conversion
+keeping its microseconds. `tests/ui/test_epoch_subsecond_ui.py` is the
+symptom: a millisecond epoch converted under the default format shows
+`.087` in the grid (it showed `…:40`), the header menu ticks the widened
+format and picking the plain one wins, and a format the case chose
+(US, milliseconds, As stored) is shown as chosen.
+`test_number_columns.py` holds each shape of "imported numbers sort as
+text" to a number column that sorts by value, through the reader it came
+in by: a "-" or "N/A" among the numbers, a column empty for the first 500
+rows (a FortiGate log's traffic keys, an IIS log's second `#Fields:`
+line, a late JSON key), padded, signed and exponent numbers. Its
+load-bearing tests are the ones that keep the fix from overreaching: a
+column found to hold timestamps further in is NOT made a datetime column,
+and the open-time pass over older tables leaves alone everything that was
+declared text rather than inferred (the analyst's preview choice, a
+key=value `tz`, a plugin's table, a column the old rule itself called a
+number). Plus that every cell NUM_RE accepts is worth what CAST reads it
+as, since `_numeric_expr` gates on it.
 `test_maintenance.py` covers the things that only exist because everything
 else only ever grows: the auto-created column indexes (listing/dropping),
 `compact()`, and `sweep_orphan_views()` — whose load-bearing test is that a
@@ -38,6 +85,35 @@ background ingest jobs (lifecycle, byte-progress, the queued-cancel path,
 cancel-drops-the-partial-source — driven through `ingest_csv`'s own
 `cancel` hook so the cancellation point is deterministic, not a race —
 multi-table sqlite jobs, spool deletion, close-with-running-job).
+`test_disk_full.py` covers a full disk (winnow/diskspace.py): each
+reader's job saying "Out of disk space" in one line (the emptiest drive
+and what became of the import, rather than a line number), logging the
+whole account (every drive, what to do, the raw error), and leaving no
+partial table unless removing it failed too, which it then says; the 507 for an upload whose
+temp folder filled while FastAPI was still parsing it (its load-bearing
+test: that one used to be a bare "There was an error parsing the body",
+logged nowhere); and that an HTTPException a route worded itself is left
+alone. The disk is faked — a commit raising SQLite's own SQLITE_FULL
+message, a write raising ENOSPC — because CI cannot mount a filesystem
+small enough to fill; the messages asserted are the ones a real full
+tmpfs produced. tests/ui/test_disk_full_ui.py holds the panel to keeping
+a failed upload's row, the "out of space" badge, and the sidebar listing
+the tables a failed import kept.
+`test_import_into_folder.py` covers choosing a table folder at import
+(`folder_id` on every route, `--folder`): its load-bearing tests are the
+stale id refused before anything is read (no job, no table), and the
+folder deleted mid-import leaving the import done and the mirrored
+subfolder at the top level rather than under a parent nothing lists;
+tests/ui/test_import_into_folder_ui.py drives both import windows.
+`test_case_group_folders.py` covers a case group's folders: its
+load-bearing tests are that a later case, or the first case leaving,
+doesn't move the first case's folder, that removing every folder lets the
+next case set one while removing the oldest case's derived one doesn't
+bring it back, and that the registry's other writes keep the folders;
+tests/ui/test_group_folder_ui.py drives + New case (the group's folders
+offered under the path, and Add this folder to), the pinned folders in
+Add from this machine…, and Add folder…/Start new cases here/Remove on
+the home screen.
 `test_cancel_op.py` covers cancellable builds, using a
 catastrophic-backtracking regex filter as a reliably-slow build to
 interrupt; its key regression assert is that the *previous* view still
@@ -47,6 +123,19 @@ lock for the *entire duration* of a read and asserts the read completes —
 a deterministic deadlock against a single-connection implementation, not a
 race — plus the dropped-view → KeyError mapping, pool recycling/drain on
 close, and read-your-committed-writes across the connection split.
+`test_column_values_spec.py` covers the value picker's This view list for
+a column that has picks of its own (`column_values(spec=...)`, POST
+/api/column_values). Its load-bearing test holds the counts to
+`group_summary` over a view built from the same spec, for each kind of
+narrowing: column filters, the filter tree and raw SQL in it, each search
+mode, tags (any of, untagged, excluded), the timeframe, Hide empty rows,
+and Hide duplicate rows with and without a tag filter after it, on a
+table and on a merge. Each case also asserts that the list did narrow,
+because a narrowing the store ignored would match the whole table on both
+sides. `tests/ui/test_value_picker_other_filters.py` is its browser half:
+the reported sequence (pick User, then Host, reopen User), the reverse,
+the search box, ticking every value clearing the column's picks, and
+Whole table one click away.
 `test_plugins.py` covers the plugin
 system end to end — loader isolation (a broken plugin never takes the
 rest down; a disabled one is discovered but never imported, proved with a
@@ -57,7 +146,10 @@ validation, asset containment, the gen cache-buster changing per reload,
 405/404/400 splits, disabled = no assets + no routes + no tabs), the
 mft_usn example parsed against synthetic NTFS fixtures built byte-by-byte
 in the test file (both fixup states; no real evidence files in the repo),
-lateral_movement's edge aggregation, and claude_assistant against a fake
+lateral_movement's edge aggregation, First/Last and Pivot ordering a
+US-format timestamp column by time (`US_TIMES`: text order puts
+`1/2/2026` before `12/30/2025` and `9:01 AM` after `10:05 AM`, with a
+blank and a `-` that must win neither end), and claude_assistant against a fake
 `anthropic` module injected into sys.modules (asserts the request shape —
 model, fallbacks, the schema cache breakpoint — with no network). `test_sql_tabs.py` covers the SQL
 pane's sub-tabs, including that they actually survive closing and
@@ -84,6 +176,22 @@ have said any number), the parts a value leaves out (seconds, a fraction
 shorter than six digits, a bare date for the delta reader) are read as
 zero, and `detect()` is checked against registry order with samples where
 the two disagree.
+`test_custom_timestamp_formats.py` covers custom timestamp patterns end
+to end: how each letter is read (the casual "dd-mm-yyyy hh:mm:ss" as
+day-month-year 24-hour, strftime, run-together digits, optional
+fractions, zones), the values a pattern must refuse rather than read
+wrong (a time after a date-only pattern, an AM/PM it doesn't read, digits
+past its end), each compile error's message, saved formats in
+`workspace/` (unique names, a hand-broken record skipped and kept),
+detection ranking a saved format ahead of a built-in on a tie and
+holding a digits-only pattern to plausible years, the column on a table,
+a merge and through a session round trip, and the routes. Its browser
+half, `tests/ui/test_custom_timestamp_formats_ui.py`, writes a pattern in
+the dialog and saves it, sees detection pick the saved format on the
+next open, and adds, edits and deletes one in Settings → Timestamps; it
+deletes every saved format in a `finally`, because they live in the
+shared server's workspace where `case_left_as_found` doesn't look, and a
+leftover one would change every later module's format detection.
 `test_tag_undo.py` covers the undo stack, and its load-bearing test is the
 one that tags an overlapping selection and asserts the *pre-existing*
 assignments survive the undo — a naive re-send-inverted implementation
@@ -107,7 +215,7 @@ only ever offers paths that actually extract, and that a batch is
 all-or-nothing (a name collision in the fifth spec must not leave four
 columns behind).
 `test_ingest_contracts.py` holds every reader (CSV, text, JSON, IIS,
-key=value, XLSX, Plaso, SQLite) to the three promises ingest_csv set,
+key=value, body file, secure log, XLSX, Plaso, SQLite) to the three promises ingest_csv set,
 since each carries its own copy of the code that keeps them: every row
 lands in order across batches (BATCH is shrunk so a 30-row fixture spans
 five), a cancel leaves no table, and a failure raised from the reader
@@ -156,6 +264,41 @@ searchable, that merge eligibility is unaffected, and both cancel
 semantics (driven through the backfill's own cancel hook, so the
 cancellation point is deterministic rather than a race — same technique
 as `test_ingest_jobs.py`).
+`test_derived_merge_partial.py` is the report that a coalesce on a merge
+of EvtxECmd's TimeCreated and MFTECmd's Created0x10 was refused because
+each column is on one table only: the coalesce, its preview reading
+both tables, the column typed datetime and sorting, filtering and
+charting by time on the merge; then that it was never about timestamps
+(a text coalesce, a one-column op and the batch route over a column one
+table has), re-derive on the merge and on a member, the "Show N unparsed
+rows" fragment on a member that lacks an input, a session carrying the
+inputs a table lacks (and still refusing one it does not vouch for), and
+the canonical-timestamp typing rule case by case.
+`test_derived_coalesce_timestamps.py` is the report that followed it:
+the two timestamp columns showed alike in the grid but stored their times
+in different shapes, and the coalesce came out text with both shapes as
+stored. A merge of three shapes (EvtxECmd's, ISO with a Z, US with a
+12-hour clock, whose 2023 stamp sorts last as text) sorted, filtered and
+charted by time; the merge preview judging each table on its own inputs;
+one table's two shapes, an offset applied; a value that isn't a time
+passed over and a row with none counted; a text input keeping the copy; a
+Parse-a-timestamp column counting as datetime; a re-derive rewriting an
+old text column; the plain merge of same-named columns in two shapes,
+which was always datetime; and `canonical_timestamp` shape by shape,
+including what it refuses. `tests/ui/test_coalesce_timestamp_shapes_ui.py`
+asserts the symptom in the grid: each row of the coalesced column shows
+the text its own table's column shows, and sorting by it puts the US row
+between the two ISO ones.
+`test_merge_partial_derived.py` is the report that derived columns were
+missing from a merge: a column derived on only some of a merge's tables,
+with the FIRST member lacking it so nothing leans on members[0], run
+through the column list (both modes, the merge builder's preview, a
+column derived after the merge), cells, filters, a raw fragment, sort,
+timeframe and histogram, grouping in both view shapes, the value list,
+tagging, CSV export, the SQL pane, save-as-table, a derive on the merge
+chained off it, re-derive, rename and remove on the merge, the unparsed
+fragment (exact, and refused where it can't be), and that no index is
+built on a table without the column.
 `test_esxi_log_shapes.py` covers the esxi_logs plugin's parser one line
 shape at a time (ESXi 5.x to 8.x hostd, vmkernel, vobd, shell, rhttpproxy,
 Linux RFC 3164, RFC 3339 and RFC 5424), its iisread-style column rules (the
@@ -168,6 +311,36 @@ the fast-path regexes and `_parse_line_slow` and requires one answer: the
 fast paths are only a speed-up if they never disagree, and a disagreement
 shows up nowhere else. `test_esxi_log_scan.py` covers the same plugin's
 folder scan, continuation folding and syslog year.
+`test_secure_log.py` covers the Linux secure / auth.log reader: the name
+rule, header splitting (no host, ESXi's severity, RFC 3339 offsets to
+UTC), `classify` one message shape at a time, and the year rule. Its
+load-bearing tests are the attacker-chosen user names (a name holding
+`from 10.0.0.1 port 22` must not move Source IP; sshd's tail decides)
+and the year: a log across New Year dated from the file's mtime, a year
+the analyst sets, and a session re-import that keeps the recorded year
+after the file's mtime has moved. It also pins the plugin precedence
+that sets this reader apart from the other built-in names: a folder scan
+and an open-with both hand `secure` to a plugin that claims it.
+`tests/ui/test_secure_queue.py` holds `secureLogNamed` to `name_says`
+over one list, then drives the queue: a path item and an upload previewed
+and imported in the year the pane shows (the upload dated from the
+browser's `lastModified`, not the spool), and **Read as** → **Secure log**
+on other text.
+`test_systemd_journal.py` covers the systemd_journal plugin. Its fixtures
+in `tests/data/journal/` were written by systemd's own tools, not by the
+reader under test: `make_fixtures.py` feeds a fixed set of entries to
+`systemd-journal-remote` in three file shapes (compact + zstd, regular +
+LZ4, regular + XZ) and has `journalctl` print each one in every lossless
+form, so the load-bearing tests compare the reader's rows for a journal
+file against journalctl's own `-o export` of that file, and every output
+form against the file. Regenerate them on a Linux box with systemd 252 or
+later (compact files need it) and the `zstd` CLI; they are committed
+xz-compressed, trimmed to their last object. The damage tests cut, punch
+holes in and corrupt copies of those files in `tmp_path` and assert both
+the rows that survive and the exact case-log sentence. The zstd tests run
+the pure-Python decoder over streams the reference encoder wrote at
+several levels, and against the standard library's on Python 3.14, which
+is the only interpreter where that test runs rather than skips.
 `test_site_palette.py` holds the Pages site and Harvest to the same
 colors: every value docs/site/assets/site.css copies from a Harvest token
 (the ones commented `/* dark --panel */` and so on) must still equal that
@@ -206,6 +379,15 @@ nothing lost, no path offered, and the value never built as markup.
 `test_popout.py` brings a pop-out back as a tab (and keeps what was typed
 out there), and opens a pop-out with no case, and one of a page the case
 doesn't have, through `window.open('')` so the window may close itself.
+It also pops a page out while the main window has four SQL runs out that
+never end on their own: the browser's six connections to the server are
+shared by every window, so the pop-out loads only because it holds no
+presence stream of its own (docs/notes/ui.md); on develop it never did.
+The runs are stopped through `server_post`, from outside the browser,
+which has no connection to spare for it. `test_dashcache.py` holds a
+board's widget previews with `page.route` and counts what goes out: no
+more than `TURN_SLOTS` at once, one more as each answers, and nothing
+more from a board once another one opens.
 `test_skin_contrast.py` takes the WCAG contrast ratio of text on its
 background in every skin and theme, resolved in the page (tokens can be
 `color-mix()` or carry alpha). `--text` is held to 4.5:1 on every surface
@@ -229,9 +411,15 @@ path on every Python and, on 3.11+, checks it against what `csv` writes.
 the grid's equivalent condition on the same table and on a merge, and
 compares the counts per group, because the plugin compiles its own WHERE.
 Its table has both '' and NULL, and a number column with a blank and a
-non-number in it. `test_session_reimport.py` re-imports a table from a
-session for every reader the session can name (IIS and key=value are in
-their own files), with and without the reader recorded, and covers a
+non-number in it. `test_pivot_timeframe.py` does the same for the
+Pivot's own timeframe: every range through the pivot and through
+`build_view`'s `time_range`, on a table with two datetime columns (one
+timestomped), the US shape, a 'T' with a zone, an empty cell and a bound
+on a value, and on a merge with a member lacking the chosen column and one
+with no datetime column at all; plus what it refuses and the dialog's
+`/timeframe` route. `test_session_reimport.py` re-imports a table from a
+session for every reader the session can name (IIS, key=value, login
+records and body files are in their own files), with and without the reader recorded, and covers a
 session with no path, a file gone from its path, and a file replaced while
 it was read. Beside the `--from` tests above, `test_updater.py`'s
 `ReleaseCli` runs `update.py` on the release path, with GitHub answered
@@ -257,9 +445,26 @@ start a quick look; each on its own server, since both switch the case.
 included) and its field filter. `test_pivot_reorder.py`: reordering the
 pivot's areas with a real pointer drag (the slot line, drops between
 chips), the ⠿ handle's menu and Alt+↑/↓; its drags end on two small moves
-because the emulated drag sends dragover a move behind the pointer. `test_firstlast_copy.py`: Copy result,
+because the emulated drag sends dragover a move behind the pointer.
+`test_pivot_timeframe_dialog.py`: the pivot's own timeframe — the dialog sends
+the range as TS_NORMALIZE writes it, refuses text that is not a time with
+the dialog still open, the chip turns off and back on and clears, the
+drill-down carries the range, and it is saved and restored with the pivot
+(its backend twin, tests/test_pivot_timeframe.py, counts every range
+through the pivot and through build_view, merges included).
+`test_pivot_to_grid.py` adds the hand-over: a cell counted under the
+pivot's timeframe opens the grid with the tables' timeframe set to it.
+`test_firstlast_copy.py`: Copy result,
 including the card it waits on when the analyst has left the tab, held
 at `job/start` so the answer lands while the tab is hidden.
+`test_plugin_timestamp_format.py`: plugins show timestamps in the case's
+format (the Pivot's labels in time order, its Min/Max, the First/Last
+preview and copy, Top values under a column format of its own), a case
+format change redraws a pivot without re-running it, in its own window
+and in a pop-out, and the context's formatter is the grid's. Its table is
+US-format with a year end in it, so stored text is neither the case's
+format nor in time order; seeded through `/api/plugin_state`, so no drag
+is in the way of what is asserted.
 
 `tests/smoke_server.py` is not a test module (no `test_` prefix, so pytest
 never collects it); CI runs it as a script. It starts `server.py --case
@@ -277,7 +482,26 @@ start writes), runs that install's own `update.py --from` on a zip of
 develop laid out like GitHub's, and checks every shipped file and every
 byte of that state, then does the same after `update.py --rollback`. Run it
 with `--from-ref v0.4.1` (any release tag); set `TMPDIR` to keep its
-folders out of a shared `/tmp`.
+folders out of a shared `/tmp`. The state is what sits under `workspace/`,
+`plugins/`, `sessions/` and `cases/` that neither release ships:
+`plugins/README.md` lives under `plugins/` but ships
+(`updater.PROTECTED_EXCEPTIONS`), so the updater rewriting it is held to
+the shipped-file check, not the state one. Counting it as state failed
+the nightly the first night develop's copy differed from the release's
+(2026-11-20, the systemd_journal example's line in it), though the update
+did exactly what it should.
+
+`tests/ui/test_select_search.py` holds the searchable drop-down list
+(static/js/selectsearch.js) and a drop-down menu's search box
+(ui.js menuFinder) to the gestures an analyst makes: a press on the Add
+derived column dialog's Parse column and Format lists, letters typed on a
+focused select, Alt+↓, the arrows, Enter, Escape (which must close the
+list and not the dialog), a second press on the select, a select inside
+an open anchoredPanel (whose panel must survive a press in the list,
+which is outside it), a list of five that keeps the browser's own, and a
+menu of six with headers and a submenu. None of it uses `select_option`:
+that sets the value without opening any list, so it passes whether the
+search works or not.
 
 ## Things that bite
 
@@ -297,6 +521,17 @@ folders out of a shared `/tmp`.
   busy (`python3 -c "while True: pass" &`, one per core), which turned
   a rare CI failure into roughly one run in eight, and record what each
   build and landing did in a `window` array to read back on failure.
+
+- **Shrink only the fuse a test is about.** A server spawned with
+  `WINNOW_NEVER_CONNECTED_EXIT_S` cut to seconds starts spending it when
+  the module loads, before the test can reach the port; on a Windows
+  runner, startup plus `spawn_server`'s readiness probe (a refused
+  connect there takes about a second to fail) ran past 3s, and
+  test_idle_shutdown.py's dropped-stream test exited as "no browser ever
+  connected" before its stream opened. The tests that connect now leave
+  that fuse long and only the two about it shorten it. Reproduce this
+  kind of failure by delaying startup and the probe rather than by
+  waiting for a slow runner.
 
 - **Two imports queued together finish in either order**, so the tables'
   ids come out in either order too. A test that compares sorted pairs of
@@ -358,7 +593,30 @@ folders out of a shared `/tmp`.
   Clean up in a `finally`, by id or name rather than by repeating the
   gesture under test, and let the `api` fixture raise on a non-2xx
   answer rather than catching it: a cleanup call that 404'd and was
-  swallowed is how that issue went unnoticed.
+  swallowed is how that issue went unnoticed. A tag key is a toggle, so
+  pressing it again on "the second row" untags only if the teardown
+  finds the same row on the same table: `one_tagged_row` in
+  test_timeline_tag_chips.py did that, and one nightly flake hunt it left
+  ui.csv with a TA row, which four test_timeline_timeframe.py tests then
+  counted. It now keeps the body `tag_written`'s response carries and
+  posts it back with `on: false`.
+
+- **A test sees a request before its fake has answered it.**
+  `page.expect_request` and a "request" listener fire as the request
+  leaves; the `page.route` handler that answers it runs after. A test that
+  goes on from there and removes the route (a fixture's `unroute` in its
+  teardown) hands the waiting request to the real server.
+  test_custom_delimiter_ui.py's faked import ran for real that way, and
+  its table was in the case for every later module in a nightly flake
+  hunt. A loop that unrouted straight after `expect_request` leaked 148
+  times in 150; after `expect_response`, none. Wait on the fake's answer
+  with `expect_response` (its `.request.post_data_json` is what was
+  sent), and fake a route from a fixture with `fake_route`
+  (tests/ui/conftest.py), which leaves only once every request it caught
+  has been answered. test_ui_test_hygiene.py fails an `expect_request` on
+  a URL its module fakes. A request a route holds, to answer by hand
+  later, has no response to wait for: a `# expect_request:` comment says
+  so (test_derive_preview_scope_ui.py).
 
 - **A debounced save outlives the test that made it.** A module-scoped
   page lives across tests, so a write the app puts off (tabState's
@@ -447,6 +705,31 @@ folders out of a shared `/tmp`.
   Only the nightly's Windows browser job can see this one, and it took
   three nights to find every module that did (test_copy_unique_values.py,
   test_sql_result_uncapped.py).
+- **A path from `tmp_path` has backslashes on Windows.** There
+  `str(tmp_path / "custom-delim.log")` is `C:\Users\…\custom-delim.log`,
+  so page JS that names a file with `p.split('/').pop()` gets the whole
+  path back. test_custom_delimiter_ui.py queued its log that way: on
+  Windows the table was named after the full path, the wait for
+  `custom-delim.log` timed out, and the cleanup, which deletes by that
+  name, left the table behind for `case_left_as_found` to fail the
+  module's last test on. It failed both nights its shard ran on Windows
+  (2026-11-16 and 11-18, #556) and passed everywhere else. The app was
+  never wrong: importer.js splits on both separators. Take the name in
+  Python (`p.name`) and hand the page `{ path, name }`, as the other
+  import tests do; tests/test_ui_test_hygiene.py fails on
+  `split('/').pop()` in tests/ui.
+  The same backslash goes the other way: the page joins a folder and a
+  file name with the separator the folder uses (home.js `joinPath`), and
+  the server answers with `os.path` in the OS's shape. So a test that
+  expects `f"{folder}/x.db-winnow"`, or takes a case's folder with
+  `rsplit("/", 1)`, passes on Linux and fails on Windows.
+  test_group_folder_ui.py did both and failed four tests the first night
+  its shard ran there (2026-11-20). Build expected paths with pathlib
+  (`folder / name`) or `os.path.join`, and take them apart with
+  `os.path.dirname`/`basename` or `.parent`/`.name`;
+  test_ui_test_hygiene.py's `test_no_path_joined_or_split_on_slash` fails
+  an f-string that puts `/` after a `tmp_path`-derived path, and a
+  `split("/")` of anything that says "path" and not "url".
 - **An import lists its table before the table has columns.** The
   background import inserts the `sources` row as it starts, with
   `columns` = `[]`, and writes the typed columns as it ends

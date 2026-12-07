@@ -34,6 +34,8 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form, Query
+from fastapi.exception_handlers import http_exception_handler
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse, FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -51,13 +53,18 @@ from winnow import updater
 from winnow import userenv
 from winnow import version
 from winnow import archive
+from winnow import bodyread
+from winnow import diskspace
+from winnow import gzipped
 from winnow import iisread
+from winnow import secureread
+from winnow import timeparse
 from winnow import utmpread
 from winnow import workspace as WS
 from winnow.sqlresults import ResultExpired, TooBig
 from winnow.store import (CASE_SUFFIX, DEFAULT_IMPORT_EXTENSIONS, PLASO_IMPORT_EXTENSIONS, SQLITE_IMPORT_EXTENSIONS, XLSX_IMPORT_EXTENSIONS, MissingTable, OpCancelled, RecordGone, Store, ViewExpired,
-                   case_lock_path, decode_text_sample, describe_case_lock, fold_leftover_wal, is_winnow_case_file,
-                   looks_like_kv_log, looks_like_utmp, probe_case_lock, q, sniff_text_encoding,
+                   case_lock_path, check_delimiter, decode_text_sample, describe_case_lock, fold_leftover_wal, is_winnow_case_file,
+                   looks_like_bodyfile, looks_like_kv_log, looks_like_utmp, probe_case_lock, q, sniff_text_encoding,
                    sweep_orphan_views)
 from winnow.store import VIEW_EXPORT_FORMATS, case_session_document_problem, pane_cell_json, session_document_problem
 
@@ -521,11 +528,100 @@ def api_log_client(body: ClientLogBody):
     return {"seq": wlog.seq()}
 
 
+# ------------------------------------------------------------ full disk
+#
+# A full disk, said as one, from any route (winnow/diskspace.py for the
+# why). Three ways one reaches a route's caller, and all three end here:
+#
+# - An upload whose temp folder filled while it was still ARRIVING. The
+#   form parse writes it to a temp file before the route runs, and FastAPI
+#   answers a failed parse with a bare 400 "There was an error parsing the
+#   body", the OSError only in its __cause__ — and logs nothing. An
+#   analyst dragging a file onto a full C: drive got that in a toast.
+# - A route that caught the error itself and re-raised it as an
+#   HTTPException(400, str(e)) — the upload routes' own copy of the file
+#   into the spool ("[Errno 28] No space left on device"), a synchronous
+#   import's "database or disk is full".
+# - Anything else that got as far as the catch-all.
+#
+# 507 Insufficient Storage, logged as an error so Case ▾ lights up: the
+# toast is gone in seconds and the disk is still full.
+
+def _disk_full_account(request: Request, exc: BaseException) -> tuple[str | None, str, list[tuple[str, str]]]:
+    """(what happened, what to do, where it writes) for diskspace.brief
+    and .message."""
+    found = diskspace.find_disk_full_error(exc)
+    path = request.url.path
+    importing = path.startswith("/api/ingest/")
+    if found is None and importing and path.endswith("/upload") and isinstance(diskspace.root_cause(exc), OSError):
+        # The file itself did not fit — an OSError, where a synchronous
+        # import's own writes fail in SQLite. The size, because the free space is measured after the partial
+        # copy was thrown away: "6.0 MB free" reads as plenty until it sits
+        # beside the file that did not fit. (Content-Length counts the
+        # form's few hundred bytes of framing too, which no size this
+        # rounds to shows.) Only the temp folder: the upload, and the spool
+        # it is copied to, are written nowhere else.
+        try:
+            size = int(request.headers.get("content-length") or 0)
+        except ValueError:
+            size = 0
+        what = f"The {diskspace.format_size(size)} file" if size else "The file"
+        return f"{what} was not received", "import it again", [("the temp folder", tempfile.gettempdir())]
+    if found is not None:                      # a reader that stopped, and knows what it kept
+        outcome, advice = found.outcome, found.advice
+    elif importing:
+        outcome, advice = "The import did not finish", "import the file again"
+    else:
+        outcome, advice = None, "try again"
+    # An import writes to the case and the temp folder; anything else may
+    # have been building a view, in the views database's folder too.
+    places = (STORE.storage_places(views=not importing) if STORE is not None
+              else [("the temp folder", tempfile.gettempdir())])
+    return outcome, advice, places
+
+
+def _disk_full_response(request: Request, exc: BaseException) -> JSONResponse:
+    # One line for the caller (the jobs panel's row, a toast); the drives
+    # and what to do go to the log.
+    outcome, advice, places = _disk_full_account(request, exc)
+    cause = diskspace.root_cause(exc)
+    record_log("error", f"{request.method} {request.url.path} — {diskspace.message(outcome, advice, places)} "
+                        f"[{type(cause).__name__}: {cause}]")
+    return JSONResponse({"detail": diskspace.brief(outcome, places)}, status_code=507)
+
+
+# FastAPI's answer to a form it could not parse, whatever the reason.
+_BODY_PARSE_FAILED = "There was an error parsing the body"
+
+
+def _passes_error_through(exc: StarletteHTTPException) -> bool:
+    """Whether an HTTPException's detail is nothing but an error it was
+    raised over — `raise HTTPException(400, str(e))` — or FastAPI's parse
+    failure, which says less than that. Those are the ones rewritten when
+    the disk is full. A route that wrote its own message ("Could not move
+    the case file: …") keeps it: it knows what was being done."""
+    if exc.detail == _BODY_PARSE_FAILED:
+        return True
+    return any(exc.detail == str(e) for e in diskspace.chain(exc) if e is not exc)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _http_error_handler(request: Request, exc: StarletteHTTPException):
+    # Only a full disk is rewritten, and only where the route passed the
+    # error's own text through — every other HTTPException goes out
+    # exactly as FastAPI's own handler sends it.
+    if exc.status_code < 500 and diskspace.is_disk_full(exc) and _passes_error_through(exc):
+        return _disk_full_response(request, exc)
+    return await http_exception_handler(request, exc)
+
+
 @app.exception_handler(Exception)
 async def _unhandled_error_handler(request: Request, exc: Exception):
     # Any route error that isn't an HTTPException / the two specific handlers
     # below lands here: record it (so it's visible in the app, not just the
     # terminal) and answer a clean 500 rather than a raw traceback.
+    if diskspace.is_disk_full(exc):
+        return _disk_full_response(request, exc)
     record_log("error", f"{request.method} {request.url.path} — {type(exc).__name__}: {exc}")
     return JSONResponse({"detail": f"Internal error: {exc}"}, status_code=500)
 
@@ -646,7 +742,7 @@ CASE_HEADER = "X-Winnow-Case"
 # What a window may still ask while its case isn't the one open here: the
 # switch itself, the home screen's list, and the plumbing that has no case.
 _CASE_FREE_PATHS = ("/api/case/open", "/api/case/current", "/api/case/quicklook/new",
-                    "/api/cases", "/api/presence", "/api/goodbye", "/api/version",
+                    "/api/cases", "/api/case_groups", "/api/presence", "/api/goodbye", "/api/version",
                     "/api/shutdown", "/api/restart", "/api/log")
 
 
@@ -878,7 +974,10 @@ class IngestPath(BaseModel):
     delimiter: str | None = None
     build_fts: bool = True
     has_header: bool = True
-    column_types: list[str] | None = None
+    # One per column, in order; None leaves that column to the import's own
+    # inference (the preview sends only the types the analyst picked)
+    column_types: list[str | None] | None = None
+    folder_id: int | None = None   # the table folder to file the new table in (GET /api/folders); None = top level
 
 
 class IngestJsonPath(BaseModel):
@@ -887,6 +986,7 @@ class IngestJsonPath(BaseModel):
     flatten_mode: str = "none"
     flatten_depth: int = 0
     build_fts: bool = True
+    folder_id: int | None = None   # as IngestPath's
 
 
 class IngestPluginPath(BaseModel):
@@ -896,6 +996,7 @@ class IngestPluginPath(BaseModel):
     options: dict = {}      # values for the format's declared options
     build_fts: bool = True
     folder_path: str | None = None   # directory import: the on-disk subfolder to file this under
+    folder_id: int | None = None     # the table folder to file it in (folder_path nests beneath it)
 
 
 class DirectoryScan(BaseModel):
@@ -914,6 +1015,10 @@ class ImportProfileWrite(BaseModel):
     include_patterns: list[str] = []
     exclude_patterns: list[str] = []
     recursive: bool = True
+    # How the "other text files" type's files are split: None reads them
+    # one line per row (raw text), else they import delimited on this.
+    text_delimiter: str | None = None
+    text_has_header: bool = False
 
 
 class CaseOpen(BaseModel):
@@ -955,8 +1060,64 @@ def api_case_current():
         return {"open": False, "case_token": None}
     # case_token is what the page sends back on every request from here on
     # (see the case guard): the case its state belongs to.
+    rec = WS.cases.find_by_path(STORE.path) or {}
+    group = rec.get("group") or ""
     return {"open": True, "path": STORE.path, "name": _case_display_name(STORE.path),
-            "temp": _is_temp_case(STORE.path), "case_token": _case_token()}
+            "temp": _is_temp_case(STORE.path), "case_token": _case_token(),
+            # The folder browser pins the group's folders for every case in
+            # the group (Import → Add from this machine…, Import a folder).
+            "group": group, "group_folders": WS.cases.group_folder_paths(group)}
+
+
+# ------------------------------------------------------------ group folders
+#
+# The folders a case group files under — see CaseRegistry's group folder
+# section in winnow/workspace.py. The first comes from the group's first
+# case; more are added, removed and reordered from the group's list on the
+# home screen.
+
+def _file_in_group(rec: dict) -> dict:
+    """After a case is created in a group or moved into one: a group with
+    no folder takes this case's."""
+    if rec.get("group"):
+        WS.cases.claim_group_folder(rec["id"])
+    return rec
+
+
+class GroupFoldersBody(BaseModel):
+    group: str
+    add: str | None = None
+    remove: str | None = None
+    make_first: str | None = None
+
+
+@app.get("/api/case_groups")
+def api_case_groups():
+    return {"groups": WS.cases.group_folders()}
+
+
+@app.post("/api/case_groups/folders")
+def api_case_group_folders(body: GroupFoldersBody):
+    """One change to a group's folders: add one, remove one, or make one
+    the first, where new cases in the group start."""
+    group = (body.group or "").strip()
+    if not group:
+        raise HTTPException(400, "Name the group")
+    ops = [k for k in ("add", "remove", "make_first") if (getattr(body, k) or "").strip()]
+    if len(ops) != 1:
+        raise HTTPException(400, "Say one change: add, remove or make_first")
+    if not any(c.get("group") == group for c in WS.cases.list()):
+        raise HTTPException(404, f"No case is in a group named {group}")
+    folder = getattr(body, ops[0]).strip()
+    if ops[0] == "add":
+        folder = os.path.abspath(os.path.expanduser(folder))
+        if not os.path.isdir(folder):
+            raise HTTPException(400, f"No folder at {folder}")
+    elif not any(os.path.normcase(p) == os.path.normcase(os.path.abspath(folder))
+                 for p in WS.cases.group_folder_paths(group)):
+        raise HTTPException(404, f"{folder} is not one of {group}’s folders")
+    WS.cases.edit_group_folders(group, **{ops[0]: folder})
+    return api_case_groups()
 
 
 # ------------------------------------------------------------ quick-look cases
@@ -1213,7 +1374,8 @@ def _relaunch_argv(args: argparse.Namespace, case: str | None) -> list[str]:
     --case it started with, since the analyst may have opened another
     since), and no window, because the ones already open reload
     themselves. What a start DID rather than what it is stays behind:
-    --open and --assoc would import their files a second time, and --force
+    --open and --assoc would import their files a second time (--folder
+    only says where --open's go), and --force
     was for a lock this process has just let go of."""
     argv = [sys.executable, str(Path(__file__).resolve()),
             "--host", args.host, "--port", str(args.port), "--no-browser"]
@@ -1962,9 +2124,21 @@ def _assoc_ingest(path: str) -> dict:
     # reader's even when a plugin claims .log (esxi_logs does) — the import
     # queue's own rule (pluginFormatFor). So is a key=value log, recognised
     # by its first line (the queue asks /api/ingest/recognise first too),
-    # and a wtmp/btmp/utmp file, by its name or its records.
+    # a wtmp/btmp/utmp file, by its name or its records, and a body file,
+    # by its name or its first line. A secure log or auth.log is NOT one of
+    # them: its name ranks below a plugin's claim (secureread.py), so with
+    # esxi_logs on it is the plugin's here as it is in the queue.
     kind = _ingest_kind_for_path(path)
-    fmt = None if kind in ("iis", "kv", "utmp") else PLUGINS.format_for_filename(os.path.basename(path))
+    if kind == "archive":
+        # An archive holds many files and the analyst picks from them;
+        # there is nobody at a dialog here. (A gzipped SINGLE file is not
+        # one: it imports as the file inside it, like any other.)
+        raise ValueError("this is an archive — open it from Case → Import files…, "
+                         "which expands it and lets you choose what to import")
+    # Routed by the name INSIDE a gzipped file, as every other router is:
+    # hostd.0.gz is the esxi_logs plugin's, as hostd.0 would be.
+    fmt = (None if kind in ("iis", "kv", "utmp", "bodyfile")
+           else PLUGINS.format_for_filename(os.path.basename(gzipped.routing_name(path))))
     if fmt is not None:
         # Synchronous, like every plugin ingest (no background job): the
         # source exists by the time this returns, so there is no job_id
@@ -2285,6 +2459,7 @@ def _case_save_as(request: Request, body: CaseSaveAsBody):
         # whose file was deleted outside Winnow) as it was; the dialog's
         # name and group are what the analyst just typed.
         rec = WS.cases.update(rec["id"], name=name, group=group)
+    _file_in_group(rec)
     WS.cases.touch_opened(rec["id"])
     with contextlib.suppress(Exception):
         instances.set_case(dest)
@@ -2678,13 +2853,13 @@ def api_cases_create(request: Request, body: CaseCreate):
             _open_store(body.path).close()
         except Exception as e:
             raise HTTPException(400, f"Could not create case file: {e}")
-    return WS.cases.create(body.path, body.name, body.group, body.notes)
+    return _file_in_group(WS.cases.create(body.path, body.name, body.group, body.notes))
 
 
 @app.put("/api/cases/{case_id}")
 def api_cases_update(case_id: int, body: CaseUpdate):
     try:
-        return WS.cases.update(case_id, name=body.name, group=body.group, notes=body.notes)
+        return _file_in_group(WS.cases.update(case_id, name=body.name, group=body.group, notes=body.notes))
     except KeyError as e:
         raise HTTPException(404, str(e))
 
@@ -2770,15 +2945,33 @@ def api_sources():
     return store().list_sources()
 
 
+def _check_import_folder(folder_id: int | None) -> None:
+    """Refuse an import into a table folder this case doesn't have, before
+    any of it runs: a stale id (deleted in another window, or from another
+    case) found out after the rows are in would leave the table somewhere
+    the analyst didn't ask for, with nothing on screen to say so."""
+    if folder_id is not None and not store().folder_exists(folder_id):
+        raise HTTPException(400, "That table folder no longer exists — choose another")
+
+
+def _file_imported(rec: dict, folder_id: int | None) -> dict:
+    """File a synchronous import's table in the folder it asked for — the
+    job routes' tables are filed by the job (Store.file_imported_sources)."""
+    if folder_id is not None:
+        rec["folder_id"] = store().file_imported_sources([rec["id"]], folder_id=folder_id)
+    return rec
+
+
 @app.post("/api/ingest/path")
 def api_ingest_path(body: IngestPath):
     if not os.path.isfile(body.path):
         raise HTTPException(400, f"No file at {body.path}")
+    _check_import_folder(body.folder_id)
     try:
-        return store().ingest_csv(
+        return _file_imported(store().ingest_csv(
             body.path, name=body.name, delimiter=body.delimiter, build_fts=body.build_fts,
             has_header=body.has_header, column_types=body.column_types,
-        )
+        ), body.folder_id)
     except Exception as e:  # surface the real parser error to the UI
         raise HTTPException(400, str(e))
 
@@ -2793,11 +2986,12 @@ def api_ingest_json_path(body: IngestJsonPath):
     that's already on disk through a multipart upload."""
     if not os.path.isfile(body.path):
         raise HTTPException(400, f"No file at {body.path}")
+    _check_import_folder(body.folder_id)
     try:
-        return store().ingest_json(
+        return _file_imported(store().ingest_json(
             body.path, name=body.name, flatten_mode=body.flatten_mode,
             flatten_depth=body.flatten_depth, build_fts=body.build_fts,
-        )
+        ), body.folder_id)
     except Exception as e:
         raise HTTPException(400, str(e))
 
@@ -2825,9 +3019,14 @@ def api_import_profiles_list():
 
 @app.post("/api/import_profiles")
 def api_import_profiles_save(body: ImportProfileWrite):
+    try:
+        check_delimiter(body.text_delimiter or None)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return WS.import_profiles.upsert(
         body.id, body.name, body.extensions, body.include_patterns,
         body.exclude_patterns, body.recursive,
+        text_delimiter=body.text_delimiter or None, text_has_header=body.text_has_header,
     )
 
 
@@ -2860,7 +3059,9 @@ async def api_ingest_upload(
     delimiter: str | None = Form(None),
     has_header: bool = Form(True),
     column_types: str | None = Form(None),  # JSON-encoded list[str], since multipart forms are flat
+    folder_id: int | None = Form(None),     # the table folder to file it in; None = top level
 ):
+    _check_import_folder(folder_id)
     spool_dir, tmp = _upload_spool(file.filename, "upload.csv")
     try:
         with open(tmp, "wb") as out:
@@ -2872,11 +3073,12 @@ async def api_ingest_upload(
         # (measured: /api/version took 2.4s mid-ingest). Sync `def` routes
         # get this from FastAPI for free; an `async def` route — which this
         # has to be, for `await file.read()` — must ask for it.
-        return await run_in_threadpool(
+        rec = await run_in_threadpool(
             _ingest_spooled, store().ingest_csv,
             tmp, name=os.path.basename(tmp), build_fts=build_fts, delimiter=delimiter or None,
             has_header=has_header, column_types=types,
         )
+        return await run_in_threadpool(_file_imported, rec, folder_id)
     except Exception as e:
         raise HTTPException(400, str(e))
     finally:
@@ -2888,16 +3090,21 @@ async def api_ingest_upload(
 PREVIEW_SAMPLE_BYTES = 512 * 1024
 
 
-def _decode_preview_bytes(raw: bytes, path: str | None = None) -> tuple[str, str]:
+def _decode_preview_bytes(raw: bytes, path: str | None = None,
+                          complete: bool | None = None) -> tuple[str, str]:
     # Decided and decoded exactly as the real ingest will (store.
     # decode_text_sample — UTF-16 by BOM, Windows-1252 when it isn't UTF-8)
     # so the preview an analyst approves is the table they actually get:
     # PowerShell's UTF-16LE exports previewed as NUL-riddled noise, and
     # Excel's cp1252 CSVs as "Jos\ufffd". A sample shorter than the cap is
     # the whole file. Returns (text, encoding label). `path`, when the file
-    # is on this disk, lets the decision see as much as the import will.
-    return decode_text_sample(raw, complete=len(raw) < PREVIEW_SAMPLE_BYTES,
-                              encoding=sniff_text_encoding(path) if path else None)
+    # is on this disk, lets the decision see as much as the import will —
+    # left out for a gzipped file, whose sample came from inside it while
+    # sniff_text_encoding would read the compressed bytes. `complete`
+    # overrides the "shorter than the cap" rule for the same reason: a
+    # decompressed head stops where the stream does, not where the cap is.
+    return decode_text_sample(raw, encoding=sniff_text_encoding(path) if path else None,
+                              complete=len(raw) < PREVIEW_SAMPLE_BYTES if complete is None else complete)
 
 
 def _iis_preview_format(log_format: str | None, name: str) -> str:
@@ -2916,30 +3123,53 @@ async def api_ingest_preview(
     file: UploadFile = File(...),
     delimiter: str | None = Form(None),
     has_header: bool = Form(True),
-    kind: str = Form("csv"),   # "text": the raw-text importer's line-per-row preview; "iis", "kv", "utmp"
+    kind: str = Form("csv"),   # "text": the raw-text importer's line-per-row preview; "iis", "kv", "utmp", "bodyfile", "secure"
     log_format: str | None = Form(None),   # iis: w3c, ncsa or native; None reads the file's name
     size: int | None = Form(None),   # utmp: the whole file's size, since only its head is sent
+    year: int | None = Form(None),   # secure: the year of the first line, when the analyst set one
+    modified: float | None = Form(None),   # secure: the file's modified time (epoch seconds), which a head can't carry
 ):
     raw = await file.read(PREVIEW_SAMPLE_BYTES)  # bounded sample — full parse happens at real ingest time
+    # A gzipped upload arrives compressed (the browser sends the head of
+    # the .gz as it sends the head of any other file), so the sample is
+    # inflated here — what the import will read is what is inside it.
+    # `complete` then means "the stream ended inside the head", not "the
+    # head is shorter than the cap", and the size a .gz's head can't
+    # carry is unknown (its trailer is at the other end of the file).
+    gz = gzipped.is_gzip_bytes(raw)
+    complete = len(raw) < PREVIEW_SAMPLE_BYTES
+    if gz:
+        raw, complete = await run_in_threadpool(gzipped.inflate_head, raw, PREVIEW_SAMPLE_BYTES)
+        size = len(raw) if complete else None
     if kind == "utmp":
         # Binary records, not text: nothing to decode, and the layout is
         # read off the bytes (utmpread.detect).
         try:
-            return await run_in_threadpool(utmpread.preview, raw, size, file.filename or "this file")
+            return await run_in_threadpool(utmpread.preview, raw, size,
+                                           gzipped.routing_name(file.filename or "this file"))
         except Exception as e:
             raise HTTPException(400, str(e))
-    text, encoding = _decode_preview_bytes(raw)
+    text, encoding = decode_text_sample(raw, complete=complete)
     try:
         if kind == "text":
             return {**await run_in_threadpool(store().preview_text_lines, text), "encoding": encoding}
         if kind == "iis":
-            fmt = _iis_preview_format(log_format, file.filename or "")
+            fmt = _iis_preview_format(log_format, gzipped.routing_name(file.filename or ""))
             return {**await run_in_threadpool(
-                store().preview_iis_text, text, fmt, complete=len(raw) < PREVIEW_SAMPLE_BYTES),
+                store().preview_iis_text, text, fmt, complete=complete),
                 "encoding": encoding}
         if kind == "kv":
             return {**await run_in_threadpool(
-                store().preview_kv_text, text, complete=len(raw) < PREVIEW_SAMPLE_BYTES),
+                store().preview_kv_text, text, complete=complete),
+                "encoding": encoding}
+        if kind == "bodyfile":
+            return {**await run_in_threadpool(
+                store().preview_bodyfile_text, text, complete=complete),
+                "encoding": encoding}
+        if kind == "secure":
+            return {**await run_in_threadpool(
+                functools.partial(store().preview_secure_text, text, complete=complete,
+                                  year=year, modified=modified)),
                 "encoding": encoding}
         # The uploaded file's own name goes through: the delimiter is read
         # from the extension first (Store._sniff), and a preview that
@@ -2947,7 +3177,7 @@ async def api_ingest_preview(
         # import then builds.
         return {**await run_in_threadpool(
             store().preview_csv_text, text, delimiter=delimiter or None,
-            has_header=has_header, name=file.filename), "encoding": encoding}
+            has_header=has_header, name=gzipped.routing_name(file.filename or "")), "encoding": encoding}
     except Exception as e:
         raise HTTPException(400, str(e))
 
@@ -3080,12 +3310,37 @@ def _ingest_kind_for_path(path: str) -> str:
     its first line is (looks_like_kv_log) — never one an extension or a
     name gives to another reader. Linux login records are recognized by
     name (wtmp, btmp.1 — utmpread.log_kind) and, renamed, by their records
-    (looks_like_utmp), asked about the same files as a key=value log."""
-    if iisread.log_format(path):
+    (looks_like_utmp), asked about the same files as a key=value log. A
+    body file likewise, by name (bodyfile, bodyfile.txt, *.body —
+    bodyread.name_says) and otherwise by its first line
+    (looks_like_bodyfile). A Linux authentication log by name only
+    (secure, auth.log and their rotations — secureread.name_says); the
+    callers that honour plugins ask them first, since that name ranks
+    below a plugin's claim.
+
+    A **gzipped single file** is the reader its inner name asks for —
+    events.json.gz is json, u_ex240501.log.gz an IIS log — because that
+    is what is in it (winnow/gzipped.py decompresses it for the reader,
+    and the content probes below read inside it too). A tarball, named
+    .tar.gz or .tgz or found by looking (gzipped.holds_tar: a support
+    bundle someone renamed), is "archive": many files, not one, and
+    archive.py's expansion is the way in."""
+    # The name routes, the file is what gets probed: `named` drops a
+    # .gz so the name gates read events.json, while every looks_like_*
+    # below still reads the file at `path` (and inside it, if gzipped).
+    inner = gzipped.inner_name(path)
+    if gzipped.holds_tar(path) or (inner is None and archive.looks_like_archive(path)):
+        return "archive"
+    named = inner or path
+    if iisread.log_format(named):
         return "iis"
-    if utmpread.log_kind(path):
+    if utmpread.log_kind(named):
         return "utmp"
-    suffix = Path(path).suffix.lower()
+    if bodyread.name_says(named):
+        return "bodyfile"
+    if secureread.name_says(named):
+        return "secure"
+    suffix = Path(named).suffix.lower()
     if suffix in SQLITE_IMPORT_EXTENSIONS:
         return "sqlite"
     if suffix in XLSX_IMPORT_EXTENSIONS:
@@ -3098,6 +3353,8 @@ def _ingest_kind_for_path(path: str) -> str:
     if kind == "text" or suffix == ".txt":
         if looks_like_kv_log(path):
             return "kv"
+        if looks_like_bodyfile(path):
+            return "bodyfile"
         if looks_like_utmp(path):
             return "utmp"
     return kind
@@ -3196,6 +3453,8 @@ class PreviewPath(BaseModel):
     has_header: bool = True
     # iis: w3c, ncsa or native; None reads the file's name
     log_format: str | None = None
+    # secure: the year of the first line, when the analyst set one
+    year: int | None = None
     # json
     flatten_mode: str = "none"
     flatten_depth: int = 0
@@ -3206,25 +3465,41 @@ def api_ingest_preview_path(body: PreviewPath):
     if not os.path.isfile(body.path):
         raise HTTPException(400, f"No file at {body.path}")
     kind = body.kind or _ingest_kind_for_path(body.path)
+    # A gzipped single file is previewed as the file inside it: a bounded
+    # DECOMPRESSED head (gzipped.head_and_end), named by the inner name
+    # (the delimiter is read from the extension, an IIS log's format from
+    # the whole name), and the date of what gzip compressed, which is what
+    # a secure log's year-less stamps are dated from. The kinds below that
+    # need a real file go through Store, which decompresses a copy.
+    named = gzipped.routing_name(body.path)
     try:
         if kind == "utmp":
             return store().preview_utmp_file(body.path)
-        if kind in ("csv", "text", "iis", "kv"):
+        if kind in ("csv", "text", "iis", "kv", "bodyfile", "secure"):
             # Same bounded sample the upload preview reads — never the file.
-            with open(body.path, "rb") as f:
-                raw = f.read(PREVIEW_SAMPLE_BYTES)
-            text, encoding = _decode_preview_bytes(raw, body.path)
+            raw, complete = gzipped.head_and_end(body.path, PREVIEW_SAMPLE_BYTES)
+            # The encoding is decided from the sample for a gzipped file:
+            # sniff_text_encoding would read the compressed bytes.
+            text, encoding = _decode_preview_bytes(raw, None if named != body.path else body.path,
+                                                   complete=complete)
             if kind == "text":
                 return {**store().preview_text_lines(text), "encoding": encoding}
             if kind == "iis":
-                fmt = _iis_preview_format(body.log_format, body.path)
-                return {**store().preview_iis_text(text, fmt, complete=len(raw) < PREVIEW_SAMPLE_BYTES),
+                fmt = _iis_preview_format(body.log_format, named)
+                return {**store().preview_iis_text(text, fmt, complete=complete),
                         "encoding": encoding}
             if kind == "kv":
-                return {**store().preview_kv_text(text, complete=len(raw) < PREVIEW_SAMPLE_BYTES),
+                return {**store().preview_kv_text(text, complete=complete),
+                        "encoding": encoding}
+            if kind == "bodyfile":
+                return {**store().preview_bodyfile_text(text, complete=complete),
+                        "encoding": encoding}
+            if kind == "secure":
+                return {**store().preview_secure_text(text, complete=complete, year=body.year,
+                                                      modified=gzipped.mtime(body.path)),
                         "encoding": encoding}
             return {**store().preview_csv_text(text, delimiter=body.delimiter or None,
-                                               has_header=body.has_header, name=body.path),
+                                               has_header=body.has_header, name=named),
                     "encoding": encoding}
         if kind == "json":
             return store().preview_json_file(body.path, flatten_mode=body.flatten_mode,
@@ -3244,19 +3519,29 @@ class RecognisePaths(BaseModel):
 def api_ingest_recognise(body: RecognisePaths):
     """What each file's content says it is, for the readers recognized by
     content rather than name: "kv" for a key=value log
-    (looks_like_kv_log), "utmp" for Linux login records under another name
-    (looks_like_utmp), else null. The import queue asks this as it queues
-    files added by path, the ones a name would leave as raw text, so the
-    queue says how a FortiGate log or a renamed wtmp will be read before
-    it imports — the browser reads an upload's first bytes itself. Reads
-    the first 8 KB of each; a path that isn't a regular file is null."""
+    (looks_like_kv_log), "bodyfile" for a body file under another name
+    (looks_like_bodyfile), "utmp" for Linux login records under another
+    name (looks_like_utmp), "archive" for a tarball a .gz name doesn't
+    own up to (gzipped.holds_tar — bundle.gz), else null. The import queue
+    asks this as it queues files added by path, the ones a name would
+    leave as raw text, so the queue says how a FortiGate log, an fls
+    listing or a renamed wtmp will be read before it imports — the browser
+    reads an upload's first bytes itself. Reads the first 8 KB of each (of
+    what is INSIDE a gzipped one); a path that isn't a regular file is
+    null."""
     if len(body.paths) > BROWSE_LIST_CAP:
         raise HTTPException(400, f"At most {BROWSE_LIST_CAP} files at once")
 
     def kind_of(p: str) -> str | None:
         if not os.path.isfile(p):
             return None
-        return "kv" if looks_like_kv_log(p) else "utmp" if looks_like_utmp(p) else None
+        if gzipped.holds_tar(p):
+            return "archive"
+        if looks_like_kv_log(p):
+            return "kv"
+        if looks_like_bodyfile(p):
+            return "bodyfile"
+        return "utmp" if looks_like_utmp(p) else None
     return {"kinds": [kind_of(p) for p in body.paths]}
 
 
@@ -3275,12 +3560,14 @@ class IngestJobPath(BaseModel):
     # csv options
     delimiter: str | None = None
     has_header: bool = True
-    # csv: one type per column, in order. iis, kv: {column name: type},
-    # since the preview sees only the start of a log a later #Fields: line
-    # (or key) adds to
-    column_types: list[str] | dict[str, str] | None = None
+    # csv: one type per column, in order, None for a column the analyst
+    # left to the import. iis, kv: {column name: type}, since the preview
+    # sees only the start of a log a later #Fields: line (or key) adds to
+    column_types: list[str | None] | dict[str, str] | None = None
     # iis: w3c, ncsa or native; None reads the file's name
     log_format: str | None = None
+    # secure: the year of the first line; None works it out from the file's modified time
+    year: int | None = None
     # json options
     flatten_mode: str = "none"
     flatten_depth: int = 0
@@ -3289,15 +3576,27 @@ class IngestJobPath(BaseModel):
     # directory import: the file's on-disk subfolder, reproduced as a sidebar
     # folder the new table is filed under ("" / None leaves it ungrouped)
     folder_path: str | None = None
+    # the table folder the analyst chose to put the new tables in (an id
+    # from GET /api/folders; None = the top level). A directory import's
+    # folder_path is reproduced beneath it.
+    folder_id: int | None = None
 
 
 def _ingest_job_options(kind: str, *, build_fts: bool, delimiter=None, has_header=True,
                         column_types=None, log_format=None, flatten_mode="none",
-                        flatten_depth=0, tables=None, folder_path=None) -> dict:
-    # folder_path rides along on every kind — the job worker files each new
-    # source under it when the ingest completes (directory import).
+                        flatten_depth=0, tables=None, folder_path=None, folder_id=None,
+                        year=None) -> dict:
+    # folder_id and folder_path ride along on every kind — the job worker
+    # files each new source under them when the ingest completes
+    # (Store.file_imported_sources). The routes check folder_id first
+    # (_check_import_folder).
     base = {"folder_path": folder_path} if folder_path else {}
+    if folder_id is not None:
+        base["folder_id"] = folder_id
     if kind == "csv":
+        # Refused here, as a 400 the import window shows, rather than as a
+        # job that starts and fails on its first line.
+        check_delimiter(delimiter)
         return {**base, "build_fts": build_fts, "delimiter": delimiter,
                 "has_header": has_header, "column_types": column_types}
     if kind == "json":
@@ -3308,7 +3607,12 @@ def _ingest_job_options(kind: str, *, build_fts: bool, delimiter=None, has_heade
                 "column_types": column_types}
     if kind == "kv":
         return {**base, "build_fts": build_fts, "column_types": column_types}
-    if kind in ("plaso", "text", "utmp"):
+    if kind == "secure":
+        # Refused here, as a 400 the import window shows, as a delimiter is.
+        if year is not None and not 1970 <= year <= 2100:
+            raise ValueError("The year of the first line must be between 1970 and 2100")
+        return {**base, "build_fts": build_fts, "year": year}
+    if kind in ("plaso", "text", "utmp", "bodyfile"):
         return {**base, "build_fts": build_fts}   # one file, one table, no options
     return {**base, "build_fts": build_fts, "tables": tables or []}
 
@@ -3318,19 +3622,27 @@ def api_ingest_job_path(body: IngestJobPath):
     if not os.path.isfile(body.path):
         raise HTTPException(400, f"No file at {body.path}")
     kind = body.kind or _ingest_kind_for_path(body.path)
+    if kind == "archive":
+        # A tarball or zip: many files, so there is a step the analyst
+        # has to take (which of them to import) that this route can't
+        # answer for them. Named rather than failed on its first line: a
+        # .gz that holds a tar is the one way to land here by accident.
+        raise HTTPException(400, f"{os.path.basename(body.path)} is an archive, not one file — "
+                                 "import it as an archive and it expands, then choose from what it held")
     if kind == "sqlite" and not body.tables:
         raise HTTPException(400, "A sqlite import needs its tables picked first")
     if kind == "xlsx" and not body.tables:
         raise HTTPException(400, "An Excel import needs its sheets picked first")
+    _check_import_folder(body.folder_id)
     try:
         return store().start_ingest_job(
             kind, body.path, name=body.name,
             options=_ingest_job_options(
                 kind, build_fts=body.build_fts, delimiter=body.delimiter,
                 has_header=body.has_header, column_types=body.column_types,
-                log_format=body.log_format,
+                log_format=body.log_format, year=body.year,
                 flatten_mode=body.flatten_mode, flatten_depth=body.flatten_depth,
-                tables=body.tables, folder_path=body.folder_path,
+                tables=body.tables, folder_path=body.folder_path, folder_id=body.folder_id,
             ),
         )
     except ValueError as e:
@@ -3350,6 +3662,9 @@ async def api_ingest_job_upload(
     flatten_mode: str = Form("none"),
     flatten_depth: int = Form(0),
     tables: str | None = Form(None),         # sqlite: JSON [{table, name?, timestamp_columns?}]
+    folder_id: int | None = Form(None),      # the table folder to file the tables in; None = top level
+    year: int | None = Form(None),           # secure: the year of the first line; None reads the file's date
+    modified: float | None = Form(None),     # the picked file's modified time (epoch seconds): see below
 ):
     """Upload-then-job: the HTTP transfer *is* this request (the browser
     gets transfer progress from its own XHR events), and the moment the
@@ -3362,12 +3677,23 @@ async def api_ingest_job_upload(
     `History.urls`, `Book1.Sheet1`, as a path import names them; a
     mkstemp spool made those `tmp3z2vauq7.urls`. And every table records
     that name, not the spool's path, as where it came from
-    (recorded_path): the spool is deleted when the job ends."""
+    (recorded_path): the spool is deleted when the job ends.
+
+    `modified` is the browser's lastModified for the picked file, put on
+    the spool so it keeps the original's date rather than the upload's: a
+    secure log's year is worked out from it (secureread.first_year), as it
+    is for a file imported in place."""
+    # Before the spool copy rather than after it: a folder deleted in
+    # another window is refused without writing a second copy of the file.
+    _check_import_folder(folder_id)
     spool_dir, tmp = _upload_spool(file.filename, f"upload.{kind}")
     try:
         with open(tmp, "wb") as out:
             while chunk := await file.read(4 << 20):
                 out.write(chunk)
+        if modified is not None and modified > 0:
+            with contextlib.suppress(OSError, OverflowError, ValueError):
+                os.utime(tmp, (modified, modified))
         table_list = json.loads(tables) if tables else None
         types = json.loads(column_types) if column_types else None
         return await run_in_threadpool(
@@ -3378,7 +3704,7 @@ async def api_ingest_job_upload(
                 kind, build_fts=build_fts, delimiter=delimiter or None,
                 has_header=has_header, column_types=types, log_format=log_format or None,
                 flatten_mode=flatten_mode, flatten_depth=flatten_depth,
-                tables=table_list,
+                tables=table_list, folder_id=folder_id, year=year,
             ),
         )
     except Exception as e:
@@ -4096,15 +4422,22 @@ def _ingest_via_plugin(path: str, format_id: str, name: str | None,
     honest answer to "which file was this"."""
     fmt = PLUGINS.get_format(format_id)  # KeyError -> 400 at the route
     opts = fmt.resolve_options(options)
-    result = fmt.parse(path, opts)
-    if not isinstance(result, dict) or "columns" not in result or "rows" not in result:
-        raise ValueError(f"Plugin format {format_id} returned no columns/rows")
-    rec = store().ingest_rows(
-        result["columns"], result["rows"],
-        name=name or result.get("name") or os.path.basename(path),
-        path=path, build_fts=build_fts,
-        column_types=result.get("column_types"),
-    )
+    # A gzipped single file (hostd.0.gz) is parsed from a decompressed
+    # copy, under the name inside it — a plugin parser takes a path and
+    # reads meaning from its name (esxi_logs takes the log type from it).
+    # The table records the .gz, as it records an upload's own name.
+    with gzipped.decompressed(path, recorded_path or path) as real:
+        result = fmt.parse(real, opts)
+        if not isinstance(result, dict) or "columns" not in result or "rows" not in result:
+            raise ValueError(f"Plugin format {format_id} returned no columns/rows")
+        rec = store().ingest_rows(
+            result["columns"], result["rows"],
+            name=name or result.get("name") or os.path.basename(path),
+            path=real, build_fts=build_fts,
+            column_types=result.get("column_types"),
+        )
+    if recorded_path is None and real != path:
+        recorded_path = os.path.abspath(path)
     if recorded_path is not None:
         store().set_source_path(rec["id"], recorded_path)
         rec["path"] = recorded_path
@@ -4118,15 +4451,17 @@ def api_ingest_plugin_path(body: IngestPluginPath):
     parsing done by a plugin-registered format instead of a built-in."""
     if not os.path.isfile(body.path):
         raise HTTPException(400, f"No file at {body.path}")
+    _check_import_folder(body.folder_id)
     try:
         rec = _ingest_via_plugin(body.path, body.format_id, body.name, body.options, body.build_fts)
-        # Directory import files this table under the folder mirroring its
-        # on-disk path and brings it in closed (same as the job path — a
-        # folder import shouldn't open a tab per file).
+        # Filed in the chosen table folder and, for a directory import,
+        # under the folder mirroring its on-disk path beneath that — and
+        # then brought in closed, as the job path does (a folder import
+        # shouldn't open a tab per file).
+        if body.folder_id is not None or body.folder_path:
+            rec["folder_id"] = store().file_imported_sources(
+                [rec["id"]], folder_id=body.folder_id, folder_path=body.folder_path)
         if body.folder_path:
-            fid = store().ensure_folder_path(body.folder_path)
-            if fid is not None:
-                store().set_source_folder(rec["id"], fid)
             store().set_tab_open(rec["id"], False)
         return rec
     except Exception as e:  # surface the real parser error to the UI, same as the other ingest routes
@@ -4140,11 +4475,13 @@ async def api_ingest_plugin_upload(
     name: str | None = Form(None),
     options: str | None = Form(None),  # JSON-encoded dict, since multipart forms are flat
     build_fts: bool = Form(True),
+    folder_id: int | None = Form(None),  # the table folder to file it in; None = top level
 ):
     # Spooled under the upload's own name (see _upload_spool — a parser
     # may read meaning from it) and removed whichever way the import ends:
     # it used to stay, a full copy of every uploaded $MFT in the temp
     # folder, with the table's path pointing at it.
+    _check_import_folder(folder_id)
     spool_dir, tmp = _upload_spool(file.filename, "upload.bin")
     try:
         with open(tmp, "wb") as out:
@@ -4154,9 +4491,10 @@ async def api_ingest_plugin_upload(
         # A plugin parser is arbitrary Python — MFT parsing, an archive
         # walk — and ran on the loop until now, the same defect the plugin
         # ROUTE dispatcher had.
-        return await run_in_threadpool(
+        rec = await run_in_threadpool(
             _ingest_via_plugin, tmp, format_id, name or file.filename, opts, build_fts,
             os.path.basename(tmp))
+        return await run_in_threadpool(_file_imported, rec, folder_id)
     except Exception as e:
         raise HTTPException(400, str(e))
     finally:
@@ -4710,6 +5048,31 @@ def api_column_values(source_id: int, column: str, limit: int = 200):
         raise HTTPException(404, "No such column")
 
 
+class ColumnValuesBody(BaseModel):
+    source_id: int
+    column: str
+    limit: int = 200
+    spec: ViewSpec | None = None
+
+
+@app.post("/api/column_values")
+def api_column_values_in_spec(body: ColumnValuesBody):
+    """The same list as the GET, counted over the rows `spec` leaves rather
+    than the whole table (Store._column_values_in_spec): the value picker's
+    list for a column that already has picks, sent its view's spec less
+    them. A POST because a spec — the filter tree, the search terms — is
+    structured and can be long, which a query string is neither. 400 for
+    what the analyst can fix (a bad regex, a filter fragment), as
+    /api/view answers it; 404 for a column the table doesn't have."""
+    spec = body.spec.model_dump() if body.spec is not None else None
+    try:
+        return JSONResponse(store().column_values(body.source_id, body.column, min(body.limit, 2000), spec=spec))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except KeyError:
+        raise HTTPException(404, "No such column")
+
+
 @app.get("/api/column_indexes")
 def api_column_indexes(source_id: int):
     """The auto-created filter indexes on a source (see
@@ -4749,9 +5112,10 @@ def api_search_index_start(source_id: int):
 
 
 @app.get("/api/column_maxlen")
-def api_column_maxlen(source_id: int, columns: list[str] | None = Query(None)):
+def api_column_maxlen(source_id: int, columns: list[str] | None = Query(None),
+                      reformatted: list[str] | None = Query(None)):
     try:
-        return store().column_max_lengths(source_id, columns)
+        return store().column_max_lengths(source_id, columns, reformatted)
     except ValueError as e:   # still importing (Store._require_columns)
         raise HTTPException(400, str(e))
     except KeyError as e:
@@ -5564,7 +5928,8 @@ def api_derived_paths(body: StructProbe):
 @app.post("/api/derived/detect")
 def api_derived_detect(body: DerivedProbe):
     try:
-        return store().detect_timestamp_format(body.source_id, body.column)
+        return store().detect_timestamp_format(body.source_id, body.column,
+                                               custom_formats=WS.timestamp_formats.list())
     except KeyError as e:
         raise HTTPException(404, str(e))
 
@@ -5572,9 +5937,87 @@ def api_derived_detect(body: DerivedProbe):
 @app.get("/api/derived/suggestions")
 def api_derived_suggestions(source_id: int):
     try:
-        return store().detect_source_suggestions(source_id)
+        return store().detect_source_suggestions(source_id, custom_formats=WS.timestamp_formats.list())
     except KeyError as e:
         raise HTTPException(404, str(e))
+
+
+# ---------------------------------------------- custom timestamp formats
+#
+# The analyst's own parsing patterns (workspace.TimestampFormats): listed
+# in the derived-column dialog's Format list and in Settings → Timestamps,
+# and tried by the two detection routes above. Each record goes out with
+# what the pattern reads — an example value for one fixed moment — or
+# what is wrong with it, so neither screen has to compile a pattern.
+
+class TimestampFormatWrite(BaseModel):
+    name: str
+    pattern: str
+
+
+class TimestampPatternTry(BaseModel):
+    pattern: str
+    values: list[str] = []
+    utc_offset: str | None = None
+
+
+def _timestamp_format_view(rec: dict) -> dict:
+    try:
+        return {**rec, "example": timeparse.compile_pattern(rec["pattern"]).example(), "error": None}
+    except timeparse.PatternError as e:
+        return {**rec, "example": None, "error": str(e)}
+
+
+@app.get("/api/timestamp_formats")
+def api_timestamp_formats_list():
+    return [_timestamp_format_view(r) for r in WS.timestamp_formats.list()]
+
+
+@app.post("/api/timestamp_formats")
+def api_timestamp_formats_create(body: TimestampFormatWrite):
+    try:
+        return _timestamp_format_view(WS.timestamp_formats.create(body.name, body.pattern))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.put("/api/timestamp_formats/{format_id}")
+def api_timestamp_formats_update(format_id: int, body: TimestampFormatWrite):
+    try:
+        return _timestamp_format_view(WS.timestamp_formats.update(format_id, body.name, body.pattern))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except KeyError:
+        raise HTTPException(404, f"No timestamp format {format_id}")
+
+
+@app.delete("/api/timestamp_formats/{format_id}")
+def api_timestamp_formats_delete(format_id: int):
+    try:
+        WS.timestamp_formats.delete(format_id)
+    except KeyError:
+        raise HTTPException(404, f"No timestamp format {format_id}")
+    return {"ok": True}
+
+
+@app.post("/api/timestamp_formats/try")
+def api_timestamp_formats_try(body: TimestampPatternTry):
+    """A pattern against values typed in by hand — Settings' "Try it"
+    box, where there is no table to sample. What the pattern means (its
+    example) comes back with each value's reading; a pattern that does not
+    compile is a 400 carrying timeparse's message. Needs no case open."""
+    params = {"pattern": body.pattern, "utc_offset": body.utc_offset}
+    try:
+        params = timeparse.validate_params("custom_pattern", params)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    cp = timeparse.compile_pattern(params["pattern"])
+    op = timeparse.OPERATIONS["custom_pattern"]
+    return {
+        "example": cp.example(),
+        "results": [{"input": v, "output": timeparse.parse_or_none(op, v, params, {})}
+                    for v in body.values[:50]],
+    }
 
 
 @app.post("/api/derived/preview")
@@ -5621,14 +6064,19 @@ def api_derived_regex_groups(body: RegexGroupsProbe):
 
 
 @app.get("/api/derived/{def_id}/unparsed_filter")
-def api_derived_unparsed_filter(def_id: int):
+def api_derived_unparsed_filter(def_id: int, source_id: int | None = None):
     """The advanced-filter fragment for "show me the rows that didn't
     parse" — built server-side so the UI never has to quote a column name
-    into SQL itself."""
+    into SQL itself. `source_id` is the table it will filter (the column's
+    own, or a merge over it), as on the remove and re-derive routes."""
     try:
-        return {"sql": store().unparsed_where_fragment(def_id)}
+        return {"sql": store().unparsed_where_fragment(def_id, source_id)}
     except KeyError as e:
         raise HTTPException(404, str(e))
+    except ValueError as e:
+        # On a merge whose tables don't all have the column: which table
+        # to open instead.
+        raise HTTPException(400, str(e))
 
 
 @app.get("/api/row_tags/undo")
@@ -7061,6 +7509,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Winnow")
     ap.add_argument("--case", default=None, help="SQLite case file (created if missing). Omit to land on the home screen.")
     ap.add_argument("--open", dest="open_files", nargs="*", default=[], help="CSVs to ingest at startup")
+    ap.add_argument("--folder", metavar="NAME", default=None,
+                    help="Put the --open tables in this table folder, created if the case has none by "
+                         "that name; a / nests (\"WS01/EventLogs\")")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--allow-host", action="append", default=[], metavar="NAME",
                     help="Extra Host header value to accept (a reverse proxy's "
@@ -7210,6 +7661,8 @@ def main() -> None:
             print(f"Importing {f} ...", flush=True)
             rec = STORE.ingest_csv(f, build_fts=not args.no_fts)
             print(f"  {rec['row_count']:,} rows in {rec['elapsed_sec']}s ({rec['rows_per_sec']:,}/s)")
+            if args.folder and STORE.file_imported_sources([rec["id"]], folder_path=args.folder) is not None:
+                print(f"  in table folder {args.folder}")
             if rec.get("ragged_rows"):
                 print(f"  {rec['ragged_rows']:,} row(s) had the wrong column count and were padded/trimmed to fit")
             if rec.get("suspect_quote_rows"):

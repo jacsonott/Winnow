@@ -375,7 +375,8 @@ export function onMenuOutsideClick(e) {
   closeMenu();
 }
 
-const focusableIn = (node) => [...node.querySelectorAll('.menu-item:not(:disabled)')];
+// Not the items a menu's search box has hidden (menuFinder).
+const focusableIn = (node) => [...node.querySelectorAll('.menu-item:not(:disabled)')].filter((n) => !n.closest('[hidden]'));
 const isTextField = (n) => !!n && (/^(INPUT|TEXTAREA|SELECT)$/.test(n.tagName) || n.isContentEditable);
 
 /* Escape is swallowed rather than left to bubble: the document-level
@@ -395,11 +396,18 @@ export function onMenuKeydown(e) {
   if (e.key === 'Escape') {
     e.preventDefault();
     e.stopPropagation();
+    // A menu with a search box took the focus when it opened (menuFinder);
+    // Escape hands it back to the button, where it was before.
+    const anchor = openMenuAnchor;
+    const hadFind = !!openMenuEl.querySelector(':scope > .menu-find');
     closeMenu();
+    if (hadFind && anchor && anchor.isConnected) anchor.focus({ preventScroll: true });
     return;
   }
   if (!['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft'].includes(e.key)) return;
   const active = document.activeElement;
+  // In a menu's search box, Left and Right move the caret.
+  if (active && active.classList.contains('menu-find') && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
   const inSub = openSubs.find((s) => s.el.contains(active));
   if (!inSub && !openMenuEl.contains(active)) {
     if (isTextField(active)) return;
@@ -506,7 +514,12 @@ export function sideRailMatch(entry, query) {
    `action` instead — {glyph, title, label(entry), run(entry)} — and that
    button takes the pin's place on every row. An entry's own `hint` is its
    second line when a search found it by name (what is set on it now, as
-   the section lists say); `warn` marks that line as needing attention. */
+   the section lists say); `warn` marks that line as needing attention.
+
+   An entry with `fixed` set is pinned by something other than the
+   analyst — the folder browser's case group folder, pinned for every case
+   in the group — so it sits at the top of Pinned with no ☆/✕ to change
+   that, and `fixed` is the word shown where the pin would be. */
 export function sideRail({ entries, groups, selected, onPick, pinsKey, match = sideRailMatch,
                            notes = {}, locked = false, label = 'What to choose', action = null }) {
   const pins = menuPins(action ? null : pinsKey);
@@ -547,6 +560,12 @@ export function sideRail({ entries, groups, selected, onPick, pinsKey, match = s
     if (hint) item.append(el('span', 'side-rail-hint' + (entry.warn && !hit.hint ? ' warn' : ''), hint));
     item.title = entry.title || '';
     item.onclick = () => onPick(entry, hit);
+    if (entry.fixed) {
+      const tag = el('span', 'side-rail-fixed', entry.fixed);
+      tag.title = entry.fixedTitle || '';
+      r.append(item, tag);
+      return r;
+    }
     if (action) {
       const act = el('button', 'side-rail-pin', action.glyph);
       act.type = 'button';
@@ -582,9 +601,10 @@ export function sideRail({ entries, groups, selected, onPick, pinsKey, match = s
     const hadPin = !!had && had.classList.contains('side-rail-pin');
     const all = entries();
     const q = search.value;
-    const pinned = pins.ids.map((k) => all.find((e) => e.key === k)).filter(Boolean);
+    const fixed = all.filter((e) => e.fixed);
+    const pinned = [...fixed, ...pins.ids.map((k) => all.find((e) => e.key === k && !e.fixed)).filter(Boolean)];
     const sections = [['Pinned', pinned, true]];
-    for (const g of groups) sections.push([g, all.filter((e) => e.group === g && !pins.has(e.key)), false]);
+    for (const g of groups) sections.push([g, all.filter((e) => e.group === g && !e.fixed && !pins.has(e.key)), false]);
     const nodes = [];
     for (const [title, members, isPinned] of sections) {
       const rows = [];
@@ -948,7 +968,11 @@ function pinnableRow(item, node, pins) {
 }
 
 export function fillMenuNode(menu, items, ctx = null, depth = 0) {
-  menu.replaceChildren();
+  // A search box at the top (menuFinder) outlives a repaint: removing it
+  // would take the focus, and what was typed, with it.
+  const find = menu.firstElementChild && menu.firstElementChild.classList.contains('menu-find')
+    ? menu.firstElementChild : null;
+  while (menu.lastChild && menu.lastChild !== find) menu.lastChild.remove();
   const pins = ctx ? ctx.pins : null;
   if (pins && depth === 0) {
     if (pins.ids.length) {
@@ -1044,12 +1068,18 @@ export function showFloating(node, rect, anchorEl) {
 export function showMenu(items, rect, anchorEl, opts = {}) {
   const menu = el('div', 'menu');
   menu.setAttribute('role', 'menu');
+  let finder = null;
   const ctx = {
     pins: opts.pins ? menuPins(opts.pins) : null,
-    repaint: () => { if (openMenuEl === menu) fillMenuNode(menu, itemsOf(items), ctx, 0); },
+    repaint: () => {
+      if (openMenuEl !== menu) return;
+      fillMenuNode(menu, itemsOf(items), ctx, 0);
+      if (finder) finder.refresh();
+    },
   };
   MENU.set(menu, ctx);
   fillMenuNode(menu, itemsOf(items), ctx, 0);
+  if (opts.search) finder = menuFinder(menu);
   if (ctx.pins) {
     menu.addEventListener('dragover', (e) => { if (isPinDrag(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
     menu.addEventListener('drop', (e) => {
@@ -1060,14 +1090,284 @@ export function showMenu(items, rect, anchorEl, opts = {}) {
     });
   }
   showFloating(menu, rect, anchorEl);
+  if (finder) finder.box.focus({ preventScroll: true });
   return menu;
 }
 
+/* A menu dropped down from a button. One with more than five things to
+   pick gets a search box at its top (menuFinder) — the same rule every
+   <select> follows (selectsearch.js). A right-click menu does not: the
+   letters typed with one up are the tag hotkeys. */
 export function dropdownMenu(anchorEl, items) {
   const wasOpenForSameAnchor = openMenuAnchor === anchorEl;
   closeMenu();
   if (wasOpenForSameAnchor) return; // second click on the same anchor just toggles it shut
-  showMenu(items, anchorEl.getBoundingClientRect(), anchorEl);
+  showMenu(items, anchorEl.getBoundingClientRect(), anchorEl, { search: true });
+}
+
+/* ------------------------------------------------- a menu's search box
+
+   More than MENU_SEARCH_ABOVE items at a menu's top level, and a search
+   box goes above them, with the focus in it: typing narrows the menu to
+   the items whose words — label, second line, and the labels inside a
+   submenu, so "base64" keeps the "Decode ▸" that leads to it — contain
+   every word typed. Headers stay over the items they head, separators
+   step aside while a search is on, and Enter takes the first item left.
+   ↓ steps from the box into the items (onMenuKeydown), and a letter typed
+   on an item comes back to the box. Returns null for a shorter menu,
+   which stays as it was. */
+export const MENU_SEARCH_ABOVE = 5;
+
+function menuTopItems(menu) {
+  const out = [];
+  for (const n of menu.children) {
+    if (n.classList.contains('menu-item')) out.push(n);
+    else if (n.classList.contains('menu-item-row')) {
+      const b = n.querySelector('.menu-item');
+      if (b) out.push(b);
+    }
+  }
+  return out;
+}
+
+function submenuLabels(items, out = []) {
+  for (const item of items || []) {
+    if (!item || item === '-' || item.header) continue;
+    out.push(item.label || '');
+    if (Array.isArray(item.submenu)) submenuLabels(item.submenu, out);
+  }
+  return out;
+}
+
+function menuItemWords(btn) {
+  const text = btn.querySelector('.menu-item-text');
+  const desc = btn.querySelector('.menu-item-desc');
+  const parts = [text ? text.textContent : btn.textContent, desc ? desc.textContent : ''];
+  const meta = BTN.get(btn);
+  if (meta && Array.isArray(meta.item.submenu)) parts.push(...submenuLabels(meta.item.submenu));
+  return parts.join(' ').toLowerCase();
+}
+
+export function menuFinder(menu) {
+  if (menuTopItems(menu).length <= MENU_SEARCH_ABOVE) return null;
+  const box = el('input', 'vp-search menu-find');
+  box.type = 'text';
+  box.autocomplete = 'off';
+  box.spellcheck = false;
+  box.placeholder = 'Search…';
+  box.setAttribute('aria-label', 'Search this menu');
+  menu.prepend(box);
+
+  function refresh() {
+    const terms = box.value.toLowerCase().split(/\s+/).filter(Boolean);
+    let header = null;
+    let headerHas = false;
+    let any = false;
+    const closeSection = () => { if (header) header.hidden = terms.length > 0 && !headerHas; };
+    for (const n of [...menu.children]) {
+      if (n === box) continue;
+      if (n.classList.contains('menu-find-none')) { n.remove(); continue; }
+      if (n.classList.contains('menu-header')) {
+        closeSection();
+        header = n;
+        headerHas = false;
+        continue;
+      }
+      if (n.classList.contains('menu-sep')) {
+        closeSection();
+        header = null;
+        n.hidden = terms.length > 0;
+        continue;
+      }
+      const btn = n.classList.contains('menu-item') ? n
+        : n.classList.contains('menu-item-row') ? n.querySelector('.menu-item') : null;
+      if (!btn) continue;   // the pin drop zone
+      const words = menuItemWords(btn);
+      const hit = terms.every((t) => words.includes(t));
+      n.hidden = !hit;
+      if (hit) { headerHas = true; any = true; }
+    }
+    closeSection();
+    if (!any) menu.append(el('div', 'vp-note menu-find-none', `Nothing here matches “${box.value.trim()}”.`));
+  }
+
+  box.addEventListener('input', refresh);
+  box.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    e.preventDefault();
+    const first = focusableIn(menu)[0];
+    if (first) first.click();
+  });
+  // A letter typed with an item focused goes to the box (and nowhere
+  // else: not to the keymap under the menu). Space and Enter still press
+  // the focused item.
+  menu.addEventListener('keydown', (e) => {
+    if (e.target === box || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+    if ((e.key.length === 1 && e.key !== ' ') || e.key === 'Backspace') {
+      box.focus();
+      e.stopPropagation();
+    }
+  });
+  return { box, refresh };
+}
+
+/* A text box that offers values to pick from: what <datalist> is for,
+   drawn as one of the app's own menus instead. Never use a datalist for
+   this. Its list is not part of the page: Chromium draws it as its
+   autofill bubble, white with the OS font on every skin, and neither the
+   skin's tokens nor color-scheme reach it. The case Group box had one,
+   and on a dark skin it was the one white thing on screen.
+
+   The box stays free text. A value that is not in the list is still a
+   value; the list only saves retyping one that is. `options` is an array,
+   or a thunk read each time the list opens. Returns a wrapper (.combo)
+   holding the input and a ▾ button: put the wrapper where the input went.
+
+   Clicking in the box, the ▾, Down or Alt+Down open the whole list, with
+   the box's current value marked; typing narrows it to the values that
+   contain what is typed. Up and Down move through it, Enter takes the
+   highlighted value, and Escape closes the list and nothing else (the
+   dialog stays open). The list lives inside the wrapper, position:
+   fixed, so it goes away with the dialog whichever way the dialog goes. */
+let comboSeq = 0;
+export function comboBox(input, options, { label = 'Suggestions' } = {}) {
+  const wrap = el('span', 'combo');
+  const caret = el('button', 'combo-caret', '▾');
+  caret.type = 'button';
+  caret.tabIndex = -1;
+  caret.title = `Show ${label.toLowerCase()}`;
+  caret.setAttribute('aria-label', caret.title);
+  wrap.append(input, caret);
+  // Room for the ▾ comes from .combo > input; an inline padding (as
+  // home.js's fieldInput sets) would beat that rule.
+  input.style.paddingRight = '';
+  const listId = `comboList${++comboSeq}`;
+  input.setAttribute('role', 'combobox');
+  input.setAttribute('aria-autocomplete', 'list');
+  input.setAttribute('aria-expanded', 'false');
+  input.setAttribute('aria-controls', listId);
+  // The browser's own form history is the same white bubble.
+  input.autocomplete = 'off';
+
+  let list = null;
+  let shown = [];
+  let idx = -1;
+  const values = () => [...new Set((typeof options === 'function' ? options() : options) || [])].filter(Boolean);
+
+  function close() {
+    if (!list) return;
+    list.remove();
+    list = null;
+    shown = [];
+    idx = -1;
+    wrap.classList.remove('open');
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+    window.removeEventListener('resize', close);
+    document.removeEventListener('scroll', onScroll, true);
+    document.removeEventListener('winnow:modalclose', close);
+  }
+  // A scroll anywhere but the list itself moves the box out from under a
+  // list that is fixed to where the box was.
+  const onScroll = (e) => { if (list && e.target !== list) close(); };
+
+  // The events tell whoever else listens that the value changed; the
+  // list's own input listener sits this one out, or it would open again
+  // on the value just taken.
+  let choosing = false;
+  function choose(value) {
+    input.value = value;
+    close();
+    choosing = true;
+    try {
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    } finally { choosing = false; }
+  }
+
+  function paint() {
+    list.replaceChildren(...shown.map((v, i) => {
+      const opt = el('button', 'menu-item combo-option' + (i === idx ? ' active' : '')
+        + (v === input.value.trim() ? ' current' : ''), v);
+      opt.type = 'button';
+      opt.tabIndex = -1;
+      opt.id = `${listId}-${i}`;
+      opt.title = v;
+      opt.setAttribute('role', 'option');
+      opt.setAttribute('aria-selected', String(i === idx));
+      // mousedown, not click: a click would blur the box first, and the
+      // blur closes the list before the click lands.
+      opt.onmousedown = (e) => { e.preventDefault(); choose(v); };
+      return opt;
+    }));
+    if (idx >= 0) {
+      input.setAttribute('aria-activedescendant', `${listId}-${idx}`);
+      list.children[idx].scrollIntoView({ block: 'nearest' });
+    } else input.removeAttribute('aria-activedescendant');
+  }
+
+  // `all`: the whole list, as the ▾ or a click opens it. Otherwise the
+  // values containing what is typed, as typing narrows it.
+  function open({ all = false } = {}) {
+    if (!input.isConnected || input.disabled || input.readOnly) return;
+    const q = all ? '' : input.value.trim().toLowerCase();
+    const vs = values();
+    shown = q ? vs.filter((v) => v.toLowerCase().includes(q)) : vs;
+    if (!shown.length) { close(); return; }
+    idx = shown.indexOf(input.value.trim());
+    if (!list) {
+      closeMenu();
+      list = el('div', 'menu combo-list');
+      list.id = listId;
+      list.setAttribute('role', 'listbox');
+      list.setAttribute('aria-label', label);
+      wrap.append(list);
+      wrap.classList.add('open');
+      input.setAttribute('aria-expanded', 'true');
+      window.addEventListener('resize', close);
+      document.addEventListener('scroll', onScroll, true);
+      document.addEventListener('winnow:modalclose', close);
+    }
+    paint();
+    const r = wrap.getBoundingClientRect();
+    list.style.minWidth = `${Math.round(r.width)}px`;
+    placeFloating(list, r);
+  }
+
+  input.addEventListener('input', () => { if (!choosing) open(); });
+  input.addEventListener('click', () => { if (!list) open({ all: true }); });
+  input.addEventListener('blur', close);
+  input.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!list) { open({ all: true }); return; }
+      if (e.altKey) { if (e.key === 'ArrowUp') close(); return; }
+      const n = shown.length;
+      idx = e.key === 'ArrowDown' ? (idx + 1) % n : (idx <= 0 ? n - 1 : idx - 1);
+      paint();
+    } else if (e.key === 'Enter' && list && idx >= 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      choose(shown[idx]);
+    } else if (e.key === 'Escape' && list) {
+      // preventDefault is what the document's Escape handler reads as
+      // "already handled", so the dialog under the list stays open.
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    } else if (e.key === 'Tab' || e.key === 'Enter') close();
+  });
+  // mousedown keeps the focus where it is, so the box never blurs (which
+  // would close the list) on the way to the click.
+  caret.addEventListener('mousedown', (e) => e.preventDefault());
+  caret.onclick = () => {
+    if (list) { close(); return; }
+    input.focus();
+    open({ all: true });
+  };
+  return wrap;
 }
 
 /* Right-click menus. `e` is the contextmenu event — its client coords are

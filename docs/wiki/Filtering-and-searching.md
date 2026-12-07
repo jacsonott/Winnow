@@ -4,7 +4,7 @@ Filtering is how a table of two million rows becomes the forty that matter. Winn
 
 ## How filters combine
 
-Every filter you set narrows the rows left by the others. Column filters, the filter builder, the search box, the tag filter, the timeframe and **Hide empty rows** are all applied together (AND). [Hide duplicate rows](Working-with-tables.md#hiding-duplicate-rows) comes after them and keeps one of each set of identical rows that are left. The line beside the toolbar shows how many rows are left, for example `58 of 400 rows`.
+Every filter you set narrows the rows left by the others. Column filters, the filter builder, the search box, the tag filter, the timeframe and **Hide empty rows** are all applied together (AND). [Hide duplicate rows](Working-with-tables.md#hiding-duplicate-rows) comes after them and keeps one of each set of identical rows that are left. While it is on, the tag filter is the exception: it is applied last, to the rows kept, so a copy hidden under a tagged row does not come back under **No tags**. The line beside the toolbar shows how many rows are left, for example `58 of 400 rows`.
 
 If nothing is left, the grid shows **No rows match** with a **Clear filters** button.
 
@@ -59,15 +59,15 @@ Equals (`=`), not-equals (`!=`) and lists (`a|b|c`) compare the exact text, case
 
 ### Numbers, dates and text
 
-When a table is imported, Winnow decides each column's type from its first 500 rows. A column is a number column if every non-empty value in that sample is a plain number such as `-12` or `3.5`. It is a datetime column if at least 80% of the sampled values look like dates. Every other column is text. A [derived column](Derived-columns.md) that extracts, decodes, combines or looks up values follows the same number rule, over all of its values rather than a sample, once it finishes building: a regex capture of byte counts is a number column. You can see each column's type in the table menu (`C`, or right-click a tab and choose **Columns…**).
+When a table is imported, Winnow decides each column's type from its first 500 rows. A column is a number column if every value in that sample is a number, such as `-12`, `3.5`, `+5`, ` 2048 ` or `1.5E+09`, apart from cells that hold no value: blanks and the placeholders logs and exporters write instead, `-`, `--`, `N/A`, `NA`, `null`, `(null)`, `None`, `nil`, `NaN`, `?` and `(empty)`, in any case. It needs at least one number. A number with digit grouping (`1,024`) or a unit (`12 KB`) is text, and so is the column it is in. A column with nothing but blanks and placeholders in the first 500 rows is typed from about 8,000 rows spread over the rest of the table, so a byte count that only later lines carry is still a number column. It is a datetime column if at least 80% of the sampled values look like dates. Every other column is text. Tables imported by an earlier version of Winnow are typed by this rule once, the first time their case is opened, and **Case ▾ → Log…** says which columns became number columns; a type you set in the import preview is kept. A [derived column](Derived-columns.md) that extracts, decodes, combines or looks up values follows the same number rule, over all of its values rather than a sample, once it finishes building: a regex capture of byte counts is a number column. You can see each column's type in the table menu (`C`, or right-click a tab and choose **Columns…**).
 
-The comparison filters (`>`, `>=`, `<`, `<=`) compare numbers when the value after the operator is a number, on any column except a datetime one. That includes a text column of numbers that is text only because a few cells say `-` or `N/A`: `>1000` there keeps `2048` and leaves out `30`. A cell that isn't a number (such as `N/A`, `-` or a blank) never matches a comparison. On a datetime column they compare the text, which puts timestamps such as `2024-01-05 13:22:01` in time order. A value that isn't a number compares text, character by character, so on a text column `>m` keeps the values that come after `m` alphabetically; on a number column it shows a "Filter error" message instead.
+The comparison filters (`>`, `>=`, `<`, `<=`) compare numbers when the value after the operator is a number, on any column except a datetime one. That includes a text column of numbers that is text only because a few cells hold a word such as `unknown`: `>1000` there keeps `2048` and leaves out `30`. A cell that isn't a number (such as `unknown`, `N/A`, `-` or a blank) never matches a comparison. On a datetime column they compare the text, which puts timestamps such as `2024-01-05 13:22:01` in time order. A value that isn't a number compares text, character by character, so on a text column `>m` keeps the values that come after `m` alphabetically; on a number column it shows a "Filter error" message instead.
 
 When a filter can't run, such as a regular expression with a syntax error, Winnow shows a "Filter error" message that names the problem and keeps the rows you had.
 
 ## The value picker
 
-The ▾ beside a column's filter box opens the value picker. It lists the column's distinct values with a count for each, most common first. Tick the values you want and click **Apply** (or press `Enter`). You can also open it with `v` for the column under the cell cursor.
+The ▾ beside a column's filter box opens the value picker. It lists the column's distinct values with a count for each, most common first. Values with the same count are listed by value, so their order is the same every time you open it. Tick the values you want and click **Apply** (or press `Enter`). You can also open it with `v` for the column under the cell cursor.
 
 ![The value picker](../screenshots/value-picker.png)
 
@@ -79,9 +79,9 @@ The ▾ beside a column's filter box opens the value picker. It lists the column
 | **All** / **None** | Tick or untick every value shown |
 | **Apply** / **Cancel** | Apply the selection, or close without changing anything |
 
-The picker starts on **This view**, so the list reflects your other filters. If the column already has a value selection, it starts on **Whole table** so that you can widen the selection again. Empty cells are listed as `(empty)`.
+The picker starts on **This view**, which works the way Excel's filter drop-downs do. The list and its counts cover the rows your other filters leave: the other columns' filters, the search box, tag filters, the timeframe, and **Hide empty rows** and **Hide duplicate rows**. The column's own value selection doesn't narrow its list, so the values you unticked earlier are still listed, unticked, and you can widen the selection again. For example, with User filtered to `alice` and Host filtered to `WS01`, User's picker lists only the users seen on WS01, with WS01's counts. A value that your other filters have already ruled out isn't offered, so you can't pick one that leaves no rows. Empty cells are listed as `(empty)`.
 
-The picker writes an ordinary filter into the column's filter box: one value becomes `=value`, several become `a|b|c`, and `(empty)` ticked alongside other values becomes `""` in the list. A value that needs [quotes](#quoted-values) gets them, such as `"a|b"|c` or `=" padded "`. **Apply** with nothing changed leaves the column's filter as it is. Ticking every value in a complete list removes the filter, unless the list is **This view** and the column's own filter decided what it lists: after a filter such as `svchost`, `>30` or `!p1` on the column, the picker lists only the values that filter leaves, and ticking them all filters to exactly those values. The one selection the box can't hold is a value with a line break in it; Winnow applies that through the filter builder instead and tells you so ("applied under Filters ▾").
+The picker writes an ordinary filter into the column's filter box: one value becomes `=value`, several become `a|b|c`, and `(empty)` ticked alongside other values becomes `""` in the list. A value that needs [quotes](#quoted-values) gets them, such as `"a|b"|c` or `=" padded "`. **Apply** with nothing changed leaves the column's filter as it is. Ticking every value in a complete list removes the filter, unless the list is **This view** and the column's own filter decided what it lists. A filter such as `svchost`, `>30` or `!p1` on the column isn't a value selection, so it does narrow the list: the picker lists only the values that filter leaves, and ticking them all filters to exactly those values. The one selection the box can't hold is a value with a line break in it; Winnow applies that through the filter builder instead and tells you so ("applied under Filters ▾").
 
 The list holds the 1,000 most common values at most. When a column has more, the picker says so. The **Find a value…** box only searches the values already listed, so to reach a rarer value, narrow the column first (for example with a contains filter) and reopen the picker.
 
@@ -167,7 +167,7 @@ The timeframe filter keeps rows whose timestamp falls inside a range. Click **�
 
 Both ends are inclusive. A date without a time means midnight at the start of that day, so an end of `2024-01-05` stops at `2024-01-05 00:00:00`. To include the whole day, end at `2024-01-05 23:59:59`.
 
-The timeframe understands timestamps written as `2024-01-05 13:22:01` (or with a `T`), US-style `1/5/2024 1:22:01 PM`, and month names such as `Jan 5 2024` or `Jan 5th, 2024 1:22 PM`. Fractions of a second and time-zone offsets in the data are ignored: the comparison uses the date and time as written. Rows whose timestamp can't be read are left out while the timeframe is on.
+The timeframe understands timestamps written as `2024-01-05 13:22:01` (or with a `T`), US-style `1/5/2024 1:22:01 PM`, day first with dashes as `05-01-2024 13:22:01`, and month names such as `Jan 5 2024` or `Jan 5th, 2024 1:22 PM`. Fractions of a second and time-zone offsets in the data are ignored: the comparison uses the date and time as written. Rows whose timestamp can't be read are left out while the timeframe is on.
 
 The timeframe stays on when you clear filters, apply a saved filter or reset the view, and the button shows ⏱ followed by the column name while it is active. Press `r` to turn it off without losing the range, and `r` again to turn it back on; opened while it is off, the dialog says *Off right now — Apply turns it back on.* **Clear** in the dialog removes it. A table with no datetime column is not narrowed by it at all.
 
@@ -177,6 +177,8 @@ What happens when you switch tables depends on **Keep applied when switching tab
 - **Off**: each table keeps its own timeframe, the way it keeps its own filters. A table you have not set one on opens without one, and going back to a table puts back the timeframe it had.
 
 The same switch is in Settings, under **Filter & search syntax**.
+
+The Pivot plugin keeps a timeframe of its own for each pivot, set from **⏱ Timeframe** in its **Filters** area. It works the same way, but it narrows only that pivot, and the tables' timeframe doesn't narrow the pivot. See [Plugins](Plugins.md#pivot).
 
 **Jump to timestamp…** in the same dialog (or `J`) scrolls to the row closest to a moment instead of filtering. Press `.` in any table to jump to the same moment again.
 
@@ -236,7 +238,9 @@ The tag chips above the grid also filter. Click a tag to show only rows carrying
 
 ## Clearing filters
 
-**Clear filters** in the toolbar, or `c`, removes the column filters, the filter builder's conditions, the search, the tag filter and any grouping. It keeps the timeframe, the sort, **Hide empty rows** and **Hide duplicate rows**. If the row under the cursor is still there afterwards, it stays selected, so you see it in context. Grouping cleared this way can be brought back with `X`.
+**Clear filters** in the toolbar, or `c`, removes the column filters, the filter builder's conditions, the search, the tag filter and any grouping. It keeps the timeframe, the sort, **Hide empty rows** and **Hide duplicate rows**. If the row under the cursor is still there afterwards, it stays selected and the grid scrolls to put it in the middle of the screen, so you see it in context. Grouping cleared this way can be brought back with `X`.
+
+Removing one filter keeps your place the same way, however you remove it: `Escape` in a filter box, deleting the text in it, ✕ on a chip in the filter bar, emptying the search box, or ticking every value in the value picker. The selected row stays selected and in view, even if you had scrolled a long way from it since selecting it. Typing in a filter box is different: while you type, the grid stays where it is.
 
 **Reset view** in the table menu does the same and also restores the table's default sort.
 
@@ -244,7 +248,7 @@ To remove only the timeframe, use **Clear** in the timeframe dialog or **Clear t
 
 ## Undoing a filter change
 
-Press `z` to undo the last filter change on the table you are looking at. Press it again to keep stepping back through earlier ones. It covers the column filters, the value picker, the filter builder, the search box, the tag filter and the timeframe, so one press also brings back the filters and search that **Clear filters** removed. Grouping comes back with `X`, as before. A word typed into a filter box or the search box comes back as one step, not a letter at a time. The sort, grouping, **Hide empty rows** and **Hide duplicate rows** are left as they are.
+Press `z` to undo the last filter change on the table you are looking at. Press it again to keep stepping back through earlier ones. It covers the column filters, the value picker, the filter builder, the search box, the tag filter and the timeframe, so one press also brings back the filters and search that **Clear filters** removed. Grouping comes back with `X`, as before. A word typed into a filter box or the search box comes back as one step, not a letter at a time. The sort, grouping, **Hide empty rows** and **Hide duplicate rows** are left as they are. If the row under the cursor is still there after the undo, the grid scrolls to it.
 
 Each table keeps its own list, so `z` never changes another table's filters. The list is gone once the tab is closed or another case is opened. Undoing a tag is a different key, `Ctrl+Z`; see [Tagging and notes](Tagging-and-notes.md#undo).
 

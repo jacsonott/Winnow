@@ -9,7 +9,8 @@ import { renderGroupStrip } from './grouping.js';
 import { histogramFollowColumns } from './histogram.js';
 import { syncColumnDock } from './columndock.js';
 import { S, clearCellSelection, gridRowCount, selClear, selSetAll, selSnapshot } from './state.js';
-import { baseColumns, columnMeta } from './tsformat.js';
+import { plural } from './tables.js';
+import { baseColumns, columnMeta, shownTsLength } from './tsformat.js';
 import { anchoredPanel, contextMenu } from './ui.js';
 import { rebuildSoon, rebuildView, syncDuplicateRows } from './view.js';
 
@@ -20,7 +21,9 @@ export function colWidth(name) {
   if (l.w) return l.w;
   const c = S.columns.find((x) => x.name === name);
   if (!c) return 140;
-  if (c.type === 'datetime') return 190;
+  // Room for the whole value in the format it is shown in: 190 holds the
+  // 19 characters of YYYY-MM-DD HH:MM:SS, not the 26 of the microsecond one.
+  if (c.type === 'datetime') return Math.max(190, dataWidthForLen(shownTsLength(name)));
   if (c.type === 'number') return 100;
   if (fillsGrid(c)) return fillWidth();
   return Math.min(360, Math.max(90, name.length * 9 + 30));
@@ -116,6 +119,35 @@ export function showAllColumns() {
   renderHead();
   render();
   saveLayout();
+}
+
+/* Every column off the grid: both lists' Hide all, for "start from
+   nothing and tick the five I want" on a table with two hundred. A
+   grouped column is left as it is: it is in the group strip, not the
+   grid, and `hidden` is never set on one (Hide duplicate rows still
+   compares it; docs/notes/ui.md). The set this replaces may have taken
+   a while to choose and Show all does not bring it back, so the toast
+   offers Undo, as replaceLayout's does; `onUndo` lets a list that does
+   not repaint from S (the table menu's) catch up. Returns the columns
+   it hid, none when the grid already showed none. */
+export function hideAllColumns({ onUndo = null } = {}) {
+  const id = S.sourceId;
+  const listed = S.order.filter((n) => !S.groupByCols.includes(n));
+  const was = listed.filter((n) => !(S.layout[n] || {}).hidden);
+  if (!was.length) return was;
+  for (const n of listed) S.layout[n] = { ...(S.layout[n] || {}), hidden: true };
+  renderHead();
+  render();
+  saveLayout();
+  toastAction(`Hid all ${plural(listed.length, 'column')}`, 'Undo', () => {
+    if (S.sourceId !== id) return;
+    for (const n of was) if (S.order.includes(n)) S.layout[n] = { ...(S.layout[n] || {}), hidden: false };
+    renderHead();
+    render();
+    saveLayout();
+    if (onUndo) onUndo();
+  });
+  return was;
 }
 
 /* A whole new order, from a dropped row in either list. */
@@ -476,7 +508,9 @@ export function renderHead() {
       // something that came out of the evidence file.
       const mark = el('span', 'hcell-derived', 'ƒ');
       const dstatus = colMetaEntry.derived_status;
+      const pattern = colMetaEntry.derived_op === 'custom_pattern' && (colMetaEntry.derived_params || {}).pattern;
       mark.title = `Derived from "${colMetaEntry.derived_from}" — ${opLabel(colMetaEntry.derived_op)}`
+        + (pattern ? ` ${pattern}` : '')
         + (dstatus === 'building' ? ' (building…)' : '')
         + (dstatus === 'partial' ? ' (incomplete — re-derive to finish)' : '')
         // A re-derive that stopped part-way clears what it wrote rather
@@ -773,12 +807,38 @@ export function saveLayoutNow() {
   }).catch(() => {});
 }
 
-const saveLayoutSoon = debounce(saveLayoutNow, 400);
+/* saveLayout's wait remembers which table it is for. saveLayoutNow reads
+   S when it runs, and openSource moves S.sourceId to the next table first
+   and its layout in only after a fetch: a wait that ran out in between
+   posted the table just left's columns under the next table's id, and
+   the change it was waiting to save was never saved at all. So a table
+   switch sends a wait still running before it moves (flushLayoutSave),
+   and a wait that finds another table open when it runs out, or its own
+   table removed (SQLite reuses a removed table's id), writes nothing
+   rather than write onto it. */
+let layoutSaveFor = null;
+const stillOpen = (id) => id != null && id === S.sourceId && S.sources.some((s) => s.id === id);
+const saveLayoutSoon = debounce(() => {
+  const id = layoutSaveFor;
+  layoutSaveFor = null;
+  if (stillOpen(id)) saveLayoutNow();
+}, 400);
+
+/* Save now what saveLayout is still waiting to, if it is for the table
+   open. For a caller about to move S to another table, before it does. */
+export function flushLayoutSave() {
+  if (layoutSaveFor == null) return Promise.resolve();
+  saveLayoutSoon.cancel();
+  const id = layoutSaveFor;
+  layoutSaveFor = null;
+  return stillOpen(id) ? saveLayoutNow() : Promise.resolve();
+}
 
 /* Every layout change ends here, which makes it the one place a hidden or
    shown column can reach "Hide duplicate rows" (it compares the visible
    columns — syncDuplicateRows decides whether that changed). */
 export function saveLayout() {
+  layoutSaveFor = S.sourceId;
   saveLayoutSoon();
   syncDuplicateRows();
 }
@@ -790,7 +850,7 @@ export function saveLayout() {
    to it. Independent of saveLayout() above, which persists per-source
    inside this one case. */
 export async function saveDefaultLayout() {
-  if (!S.sourceId || !S.columns.length) return;
+  if (!S.sourceId || !S.columns.length) return false;
   try {
     await post('/api/column_layouts', {
       // Keyed by the imported file's own columns: a derived column is this
@@ -800,9 +860,11 @@ export async function saveDefaultLayout() {
     });
     // Said here because it is exactly what went wrong: a table that
     // already has a layout keeps it, and nothing else said so.
-    toast('Saved as the default layout for these columns. A table that already has a layout keeps it until the default is applied from Layout in its table menu', 6000);
+    toast('Saved as the default layout for these columns. A table that already has a layout keeps it until the default is copied onto it from Save & copy layout in its table menu', 6000);
+    return true;
   } catch (e) {
     toast('Could not save default layout: ' + e.message, 4000);
+    return false;
   }
 }
 
@@ -857,11 +919,11 @@ export async function applyDefaultLayout() {
   }
   if (S.sourceId !== id) return;
   if (!found) {
-    toast('No default layout is saved for these columns yet — "Save this layout as the default" under Layout in the table menu of a table with them saves one', 5000);
+    toast('No default layout is saved for these columns yet — "Save this table’s layout as the default", under Save & copy layout in the table menu of a table with them, saves one', 5000);
     return;
   }
   const { order, layout } = defaultLayoutResult(found);
-  replaceLayout(order, layout, 'Applied the default layout for these columns');
+  replaceLayout(order, layout, 'Copied the default layout for these columns onto this table');
 }
 
 /* What applying a saved default leaves on the table on screen: the
@@ -936,14 +998,30 @@ export function copiedColumns(fromColumns, shared) {
 
 /* ------------------------------------------------------- column autosize */
 
-/* The longest value in each of `names`, which is all the server measures:
-   a table's every column cost seconds on a big table to fit one. */
+/* The longest value each of `names` SHOWS, in characters, measuring only
+   those columns: a table's every column cost seconds on a big table to fit
+   one. A datetime column shown in a timestamp format (shownTsLength) is
+   not as long as its stored text: every value that reads as a timestamp
+   is written at the format's own length, and only the rest are shown as
+   stored, so the server is asked for the longest of those (`reformatted`)
+   and the format's length is added here. Measured as stored, a column of
+   "6/3/2026 1:02:03" was fitted to 16 characters and its 19-character ISO
+   form was cut off at the seconds (docs/notes/ui.md). */
 export async function fetchColumnMaxLens(names) {
   if (!S.sourceId) return null;
   const qs = new URLSearchParams({ source_id: S.sourceId });
   for (const n of names) qs.append('columns', n);
-  try { return nameMap(await api(`/api/column_maxlen?${qs}`)); }
+  const formatted = names.filter((n) => shownTsLength(n) != null);
+  for (const n of formatted) qs.append('reformatted', n);
+  let lens;
+  try { lens = nameMap(await api(`/api/column_maxlen?${qs}`)); }
   catch (e) { toast('Could not measure column widths: ' + e.message); return null; }
+  // Read again rather than reused: a format picked while the request was
+  // out is the one the width is for.
+  for (const n of formatted) {
+    if (n in lens) lens[n] = Math.max(lens[n] || 0, shownTsLength(n) || 0);
+  }
+  return lens;
 }
 
 /* 0/null means "no cap". Stored with the other per-browser look-and-feel
@@ -991,8 +1069,13 @@ export function headerWidthFor(name) {
   return Math.ceil(label.scrollWidth + extras + gap * siblings + pad) + 1;
 }
 
+/* What `len` characters of cell text take, padding included. */
+export function dataWidthForLen(len) {
+  return Math.max(60, (len || 0) * 7 + 24);
+}
+
 export function widthForLen(name, len) {
-  const dataPx = Math.max(60, (len || 0) * 7 + 24);
+  const dataPx = dataWidthForLen(len);
   const headPx = headerWidthFor(name) || (name.length * 7 + 24);
   const px = Math.max(dataPx, headPx);
   const cap = autofitMaxWidth();
@@ -1024,6 +1107,24 @@ export async function autofitAllColumnWidths() {
   }
   renderHead(); render(); saveLayout();
   toast('Columns autofit to content');
+}
+
+/* After the analyst picks how a column's timestamps are shown: a column
+   with a width of its own (dragged or fitted) that is now too narrow for
+   what it shows is widened to fit, the way a fit would. Never narrowed —
+   a width the analyst chose that still holds the values is theirs — and
+   a column with no width of its own needs nothing, since colWidth's
+   default follows the format already. */
+export async function widenToShow(name) {
+  if (!(S.layout[name] || {}).w) return;
+  const sourceId = S.sourceId;
+  const maxlens = await fetchColumnMaxLens([name]);
+  if (!maxlens || sourceId !== S.sourceId) return;
+  const l = S.layout[name];
+  const need = widthForLen(name, maxlens[name]);
+  if (!l || !l.w || l.w >= need) return;
+  S.layout[name] = { ...l, w: need };
+  renderHead(); render(); saveLayout();
 }
 
 export async function autofitOneColumn(name) {

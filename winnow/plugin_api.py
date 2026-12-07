@@ -124,7 +124,18 @@ A tab plus its backend route, the full custom-UI shape:
     # ("/api/plugin/<fs_name>") for the plugin's own routes, winnow.assets
     # for its other files, winnow.sql() for read-only case queries,
     # winnow.schemaText() for an LLM-ready schema dump, and winnow.state
-    # (live getters: sources, sourceId, tags, variables, timeRange, view).
+    # (live getters: sources, sourceId, tags, variables, timeRange, view,
+    # tsFormat).
+    # winnow.formatTimestamp(value, format?) shows a stored timestamp the
+    # way the case says timestamps read (state.tsFormat: the case's own
+    # format, else the machine default, else ISO) — the grid's formatter,
+    # so a plugin's labels match the grid rather than the shape the file
+    # wrote; a value it cannot read comes back unchanged. displayCell(
+    # column, value) is a cell of the table open in the grid exactly as the
+    # grid paints it (a column's own format beats the case's), for a panel
+    # that follows the grid. onTimestampFormatChange(cb) fires with
+    # {tsFormat, column} when either changes, so what was formatted can be
+    # re-drawn. Display only: send and match the stored value.
     # winnow.tabState (get/set/clear) is this mount's own row in the CASE
     # file, for state that should survive the case being closed — a mount
     # is torn down with no callback, so it is written as the analyst works
@@ -134,13 +145,18 @@ A tab plus its backend route, the full custom-UI shape:
     # be gone. get() answers {error: true} rather than null when the read
     # itself failed, so a mount can refuse to save over state it could not
     # see.
-    # winnow.openFiltered(sourceId, pairs, {where, tags, clearTimeframe})
-    # opens a table in the grid on the rows behind a mark: `pairs` exact
-    # values ([{column, value}], into the column filter boxes), `where`
-    # filter-builder conditions ([{column, op, value}]) ANDed on, `tags`
-    # the tag filter in the ribbon's spelling, and `clearTimeframe` for a
-    # count that ignored the case timeframe. It replaces whatever filters
-    # the table had: a navigation, not a refinement.
+    # winnow.openFiltered(sourceId, pairs, {where, tags, clearTimeframe,
+    # timeRange}) opens a table in the grid on the rows behind a mark:
+    # `pairs` exact values ([{column, value}], into the column filter
+    # boxes), `where` filter-builder conditions ([{column, op, value}])
+    # ANDed on, `tags` the tag filter in the ribbon's spelling,
+    # `clearTimeframe` for a count that ignored the case timeframe, and
+    # `timeRange` ({column, start, end}) for a count over a stretch of time
+    # of its own, which the case timeframe is set to. It replaces whatever
+    # filters the table had: a navigation, not a refinement.
+    # winnow.timestampField(label, input) is the Timeframe dialog's
+    # timestamp box — label above, 📅 calendar beside — for a plugin's own
+    # range dialog.
     # Optional exports: onShow/onHide, called on every tab switch.
     # A tab can be popped out into a window of its own (static/js/popout.js),
     # which is a second copy of the app showing only that tab: there,
@@ -259,7 +275,7 @@ PAGE_PANEL_PAGES = ("sql", "notes")
 # provides, with a message that says to update Winnow — the failure mode
 # is otherwise an AttributeError deep inside register() that reads like a
 # plugin bug.
-PLUGIN_API_VERSION = 15
+PLUGIN_API_VERSION = 17
 
 FORMAT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 # API routes may nest ("chat/stream") but each segment keeps the same shape.
@@ -539,7 +555,9 @@ class PluginAPI:
     q = staticmethod(_store_q)
     #: "Does this text look numeric" — the same test the grid's own
     #: right-alignment and numeric sorting use, so a plugin's tables agree
-    #: with the rest of the app.
+    #: with the rest of the app. Exactly what CAST(x AS REAL) reads in full
+    #: (sign, decimals, exponent, surrounding spaces; no digit grouping):
+    #: gate a cast on its pattern rather than on a copy of it.
     NUM_RE = _store_num_re
 
     def __init__(self, registry: "PluginRegistry | _Loaded", plugin_name: str,
@@ -674,9 +692,11 @@ class PluginAPI:
         every grid rebuild — filter, sort, search, timeframe, table
         switch; returns an unsubscribe), `state.view` (the current view's
         {view_id, row_count}), `setTimeRange({column, start, end})` /
-        `clearTimeRange()` to drive the case timeframe filter, and
+        `clearTimeRange()` to drive the case timeframe filter,
         `onAppearanceChange(cb)` so a canvas painted with the accent can
-        redraw when the look changes. The toggle
+        redraw when the look changes, and `displayCell(column, value)` /
+        `onTimestampFormatChange(cb)` to show a value as the grid under it
+        does — a timestamp in its column's format. The toggle
         state persists per browser; the strip hides with the toolbar on
         page tabs."""
         if not FORMAT_ID_RE.match(id or ""):

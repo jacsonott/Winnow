@@ -1,7 +1,7 @@
 # Plugins: the extension host and the example plugins
 
 `plugin_api.py`, `plugins/`, `examples/plugins/` (mft_usn, lateral_movement,
-pivot, claude_assistant, top_values, …). The authoring contract
+pivot, claude_assistant, top_values, esxi_logs, systemd_journal, …). The authoring contract
 lives in `plugin_api.py`'s module docstring and
 [docs/writing-plugins.md](../writing-plugins.md); this is what bites the
 *host*.
@@ -322,10 +322,11 @@ see [docs/notes/README.md](README.md) for the whole set.
     spelling (`_tag_clauses`).
   - **"Show these rows in the grid" is a translation, and it has to be
     exact.** The cell's rows reach the grid through
-    `winnow.openFiltered(id, pairs, {where, tags, clearTimeframe})`:
+    `winnow.openFiltered(id, pairs, {where, tags, timeRange | clearTimeframe})`:
     the cell's values as box filters, the Filters area as filter-tree
     conditions (`gridFilterFor` in ui/tab.js), the chips as `S.tagFilter`
-    verbatim. Each pivot operator maps to the grid operator whose SQL is
+    verbatim, and the pivot's own timeframe as `S.timeRange` (or the
+    tables' turned off when the pivot has none; next entry). Each pivot operator maps to the grid operator whose SQL is
     the same — `not_in` is an AND of `not_equals`, each already
     `(c <> ? OR c IS NULL)` — and tests/test_plugins.py
     (`test_pivot_filters_open_the_rows_the_grid_finds`) runs every one
@@ -338,6 +339,28 @@ see [docs/notes/README.md](README.md) for the whole set.
     UI rather than translated. A new operator needs a twin in
     `_compile_condition` and a line in that test, or the grid opens other
     rows than the cell counted, under a filter that looks right.
+  - **The pivot's timeframe is its own, and compiles as the grid's does.**
+    Each pivot carries `{enabled, column, start, end}` — `S.timeRange`'s
+    shape and meanings — saved with its definition, and `_time_clauses`
+    builds the range: values through `ts_normalize_sql`, bounds through
+    `TS_NORMALIZE` (inlined as quoted literals, so the clause has no
+    placeholders and `_where`'s parameter order is untouched). It is not
+    the tables' range for the reason the Filters area is not the grid's
+    filters, and it can't be read from the view either. What has to stay
+    true is that it selects what `_compile_where`'s timeframe selects,
+    because "Show these rows in the grid" sets the tables' timeframe to it
+    (`openFiltered`'s `timeRange`, API 16). Two places that is not free:
+    **a merge** — the union pads a column a member lacks with NULL, but the
+    grid reads such a member through every datetime column it does have,
+    and a member with none at all is not narrowed; `_time_clauses` writes
+    one arm per member with `_member_has`, a copy of store's
+    `_member_column` rule (fold A-Z, the first column of a name wins, a
+    derived column never stands in for a file one). And **what the grid
+    forgives**: a bound it can't read, or a table with no datetime column,
+    narrows nothing there; the pivot refuses both by name instead, and
+    `/timeframe` normalises the bounds while the dialog is open, so the
+    refusal lands where the text was typed. tests/test_pivot_timeframe.py
+    counts every case through both compilers, merges included.
   - **One statement for every grouping level, or the pivot is a table
     scan per level.** It used to run one `GROUP BY` per level, each a full
     scan of the source, and on a wide table the scan is most of the cost:
@@ -353,6 +376,20 @@ see [docs/notes/README.md](README.md) for the whole set.
     `_agg_expr`'s own SQL, so a rolled-up cell is the same expression over
     the same rows; and Distinct count can't be rolled up, so its column
     joins the base's keys instead.
+  - **Min/Max of a timestamp column roll up a key, not the value.** MIN
+    and MAX over the text are time order only for ISO, and a blank cell is
+    every group's Min. `_time_key` is `ts_normalize_sql`'s fixed 19
+    characters followed by the value, NULL for a cell that isn't a time,
+    and the base keeps that key as the partial; only the answer takes the
+    value back off (`_untime`), so a subtotal rolls up keys like any other
+    MIN. Min and Max of one column each call the normalizer, so a US-format
+    column with both costs about 2 s per 300k rows (7 s per 1M) where its
+    text took 0.2 s; ISO takes the SQL fast path. A derived datetime column
+    on a table of its own skips the key (`_is_timed`): timeparse writes it
+    as ISO and NULL where the input did not parse, so plain MIN and MAX are
+    already right, at the old cost. Deriving an ISO copy of a US column is
+    the analyst's fast path. On a merge the name may be a file column in
+    another member, so it keeps the key.
   - **On a merge, match tags per member, not with a row-value IN.**
     `(s.source_id, s.rid) IN (SELECT source_id, rid FROM row_tags …)` is
     correct over `_scope`'s union and fine when it keeps rows, but SQLite
@@ -411,6 +448,21 @@ see [docs/notes/README.md](README.md) for the whole set.
     ends, so it is a bookend only in a group with no number at all, and
     the Last row's `{which:number}` is the count of numbers, not the
     group size, whenever there is one.
+  - **A datetime-sorted column keys on its time, not its text.** Text
+    order is time order only for ISO: a US-format group ("1/2/2026" <
+    "12/30/2025", "9:01 AM" after "10:05 AM") came back with First and
+    Last picked from the wrong places, and a blank cell was every group's
+    First. `_time_key` puts `ts_normalize_sql`'s 19-character
+    `YYYY-MM-DD HH:MM:SS` behind the `T`, then the hexed text (the
+    fraction of a second, as the grid's time sort breaks ties), then the
+    tie. A cell with no time has no normalized form; `'T' || NULL` is
+    NULL, so `COALESCE` falls through to a `U` key, after every time, and
+    the normalizer runs once a row. For MAX that cell is re-lettered `A`,
+    so it wins neither end, as a number column's non-numbers don't; `pos`
+    counts the times, and the last bookend's `ord` gets its `U` back so
+    the result lists it after the times both ways. Each non-ISO cell is a
+    trip into Python, as the grid's time sort is: about 1 s more per
+    300k US-format rows, and ISO stays close to what it was.
   - **Put the bookends in order and cut them to the limit before reading
     any row.** Fetching every bookend by rid and sorting afterwards made
     Host + User (486k groups on the 693k-row table) slower than the
@@ -577,6 +629,41 @@ see [docs/notes/README.md](README.md) for the whole set.
     outside-click. Fine for a completion popup tied to an input
     (First/Last's `fl-ac` owns its keys on purpose); not for a menu.
   `tests/ui/test_field_place_menu.py` pins all of it against both tabs.
+
+- **A plugin shows timestamps in the case's format, and sends the stored
+  text** (`winnow.formatTimestamp` / `displayCell` / `state.tsFormat` /
+  `onTimestampFormatChange`, plugin API 17 / context `apiVersion` 11).
+  Before it, every plugin painted what the file held: the grid said
+  `2026-06-03 13:02:03` and the Pivot beside it `6/3/2026 1:02:03 PM`.
+  The formatter is tsformat.js's own, so a shape the grid learns to read,
+  a plugin reads too; there is no copy to keep in step. Four things bite:
+  - **Format at the label, never at the key.** Pivot groups, filters
+    and builds `openFiltered` from the stored values; two spellings of
+    one instant are two groups in the table and stay two rows that read
+    the same. A formatted value sent back matches nothing.
+  - **The case's format, not a column's.** `formatTimestamp` is the case
+    setting over the machine default (`caseTsFormat`), because a tab's
+    table is often not the grid's and a column's format lives in the
+    grid's table's layout. `displayCell` is the grid's own rule
+    (column format first) and only means anything for the table the grid
+    has open, which is why only Top values, a panel over the grid,
+    uses it.
+  - **Shown formatted, the stored text's order reads as shuffled**
+    (`6/10/2026` before `6/3/2026`, month names alphabetical), so the
+    Pivot orders a datetime field's keys by `formatTimestamp(v, 'iso_us')`
+    (`keyOrder`): blank first as before, timestamps in time order, then
+    anything that is not one.
+  - **A format change has to reach the plugin.** Settings and the column
+    menu call `announceTsFormat` (`winnow:tsformat`), and popout.js
+    reloads the settings in the other windows on a `/api/case_settings`
+    or `/api/settings/app` write and announces there, or a pivot popped
+    out kept the old format until it was reloaded. First/Last's preview
+    knows which result columns are timestamps from the REQUEST that made
+    it (`timedColumns`), not the sheet: with Auto-update off the sheet
+    may have moved on under the preview on screen. Its description is
+    rendered server-side and stays stored text, like the table Create
+    writes.
+  `tests/ui/test_plugin_timestamp_format.py` pins all of it.
 
 - **Pivot's areas reorder, and the drop slot is read from the pointer.**
   `addField` used to open with `if (from === zone) return` and always
@@ -764,6 +851,54 @@ see [docs/notes/README.md](README.md) for the whole set.
   ~10 µs a call, so a dotted quad is checked by hand and only IPv6 goes
   through it; a key's column is cached by its spelling; the canonical
   stamp is built in pass two only.
+
+- **systemd_journal finds entries by walking the file, not its entry
+  arrays.** journalctl, and everything built on sd-journal, reaches an
+  entry through the chain of ENTRY_ARRAY objects the header points at. On
+  a healthy file that is the same set; on a file a crash, a full disk or a
+  short copy left behind, the chain stops short of what is on disk and
+  journalctl stops with it. journald only ever appends objects, so file
+  order is write order and an entry's DATA objects always come before it:
+  a walk from `header_size` reads every entry still there, including ones
+  never linked into the arrays or counted in the header. Checked against
+  journalctl on all 16 combinations of layout, compression and keyed hash
+  (identical rows), and on copies cut short, holed and killed mid-write,
+  where it reads the entries on both sides of the damage. Don't
+  "simplify" it into following the
+  arrays. Three details hold it up. **The end** is the smaller of the file
+  and `header_size + arena_size`, and an all-zero object header past the
+  header's `tail_object_offset` is the arena's unused, preallocated tail
+  (journald grows files in 8 MiB steps), while zeros before it are damage.
+  **Resync** after damage moves 8 bytes at a time to an object header that
+  validates AND is followed by one that does (or by zeros, or the end): a
+  lone plausible header is easy to hit inside a payload. **An
+  online file's header is stale by design** (journald updates `n_entries`
+  and the tail lazily), so "more entries than the header counts" is an
+  info line in the case log, and only fewer is a warning. One consequence
+  of reading by walk: columns come from every DATA object in the file, so
+  a DATA object whose ENTRY a crash never wrote can add a column no row
+  fills.
+  **The two layouts differ in two places**: compact (systemd 252+, flag
+  0x10) puts a DATA payload at 72 rather than 64 and makes an entry item a
+  4-byte offset rather than offset + hash (16 bytes). `_BOOT_ID` comes from
+  the ENTRY header and a DATA `_BOOT_ID=` item is skipped, as `journalctl
+  -o export` does; the export and JSON forms carry it as a field. **zstd**
+  is `compression.zstd` on 3.14 and `zstd.py` (RFC 8878, pure Python)
+  before it, about 30x slower (5 to 10 MB/s), which is tolerable only
+  because journald compresses just the fields over its threshold (512
+  bytes by default): long command lines, kernel dumps, core dumps. A
+  compressed field is decompressed only as far as a cell keeps
+  (`FIELD_MAX`, 1 MiB): a `COREDUMP=` field can be hundreds of MB.
+  **The header set is only the columns every table has** (the six lead
+  columns and `_BOOT_ID`), because `{{all:header_set:…}}` selects the
+  set's columns and the rest depend on what each file's entries carry; so
+  the overview board can't count `_SYSTEMD_UNIT` across tables, and
+  `indexes: ["Identifier"]` is there because most of its queries filter
+  on it. **Routing**: `.json` and `.txt` are built-in extensions, which
+  `pluginFormatFor` lets win, so journalctl output saved under either
+  reaches the plugin only through the manager's **Import files…**; the
+  format reads by content, so any name works that way, and `.export`
+  is only a convention the format claims.
 
 - **A plugin's dashboard is offered, not applied** (`register_dashboard`,
   API 8). It appears under Dashboards ▸ Library beside the machine-wide

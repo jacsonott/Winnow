@@ -2,7 +2,7 @@
 
 A plugin is a small Python extension that adds something Winnow doesn't do
 on its own: an import format for a raw artifact, a page tab with its own
-tool, a panel beside the grid, a dashboard. Seven ship with Winnow as
+tool, a panel beside the grid, a dashboard. Eight ship with Winnow as
 examples and are listed in the plugin manager ready to switch on; the rest
 are ones you or a colleague write. This page covers turning plugins on and
 off, installing one, what happens when one breaks, and what each bundled
@@ -203,6 +203,7 @@ place for a secret.
 | [mft_usn](#mft_usn) | mft-usn | Import formats for raw `$MFT` and `$J` |
 | [lateral_movement](#lateral_movement) | lateral-movement | A **Lateral movement** tab: movement between hosts over time, by account, with paths |
 | [esxi_logs](#esxi_logs) | esxi-logs | An import format for ESXi and Linux host logs, and a board |
+| [systemd_journal](#systemd_journal) | systemd-journal | An import format for Linux journal files and `journalctl` output, and a board |
 | [top_values](#top_values) | top-values | A **Top values** panel above the grid |
 | [claude_assistant](#claude_assistant) | claude-assistant | A **Claude** tab and a **Copilot** panel in the SQL pane. Uses the network |
 
@@ -238,7 +239,10 @@ on is no longer the same column.
 
 Values can be **Count**, **Distinct count**, **Sum**,
 **Average**, **Min** or **Max**; Count counts non-empty cells, and Sum and
-Average ignore text that isn't a number. Filters use `is any of`,
+Average ignore text that isn't a number. Min and Max of a datetime column
+are the earliest and latest by time, however the file wrote it
+(`1/2/2026 9:01:00 AM` is later than `12/30/2025 11:00:00 PM`), and skip
+cells that aren't a time, such as a blank. Filters use `is any of`,
 `is none of`, `contains`, `does not contain`, `starts with`,
 `> (numeric)`, `< (numeric)`, `is empty` and `is not empty`. In
 `is any of` and `is none of`, **(blank)** is an empty cell, whether the
@@ -254,7 +258,30 @@ many rows of the pivot's table carry that tag. When you come back to the
 Pivot tab from the grid, a pivot filtered on tags runs again, so rows you
 tagged in the meantime are counted.
 
+**⏱ Timeframe**, in the heading of **Filters**, counts only the rows from
+a stretch of time. Its dialog is the table toolbar's **Timeframe filter**
+for this pivot: pick **All datetime columns (catches a match on any of
+them)** or one column, type a **Start** and an **End** (or pick them with
+📅), and click **Apply**. The same timestamp spellings work as in the
+tables' timeframe, both ends are included, and an end left empty is open.
+**Fill range** copies in the tables' timeframe, or the earliest and latest
+moment among the tagged rows (all tags, or the ones you click). Text that
+isn't a time is refused with the dialog still open, and an **End** before
+the **Start** is too. Once set, the range sits at the top of **Filters**:
+click it to change it, ✕ to clear it, or right-click it for **Turn it off**,
+which counts every row again but keeps the range to turn back on (the
+dialog's **Turn off** does the same). The timeframe belongs to the pivot:
+the tables' timeframe doesn't narrow it, it doesn't narrow the tables, and
+each pivot has its own. It is greyed out on a table with no datetime column.
+
 - **Subtotals** and **Grand totals** toggle the total rows and columns.
+- A datetime field's values are shown in the case's timestamp format
+  (**Case ▾ → Case settings… → Timestamps**), in the row and column
+  labels, a **Min** or **Max** of it, the **Filters** value list and the
+  rows behind a number, and its rows and columns are in time order. The
+  pivot still groups on the text the file holds, so two spellings of
+  the same moment (`6/3/2026 1:02:03 PM` and `2026-06-03 13:02:03`) stay
+  two rows that read the same.
 - While a change is being worked out, the status line says
   **Aggregating…** and the table already on screen stays, dimmed, until the
   new one replaces it. Its numbers can't be clicked in the meantime.
@@ -265,8 +292,10 @@ tagged in the meantime are counted.
   right-click menu, opens the table in the grid on all of them: the
   cell's values in the column filters, the pivot's **Filters** as
   conditions in the filter builder, and its tag chips on the tag ribbon,
-  ready to read, tag and export. The timeframe filter is turned off on the
-  way, because the pivot counts the whole table. A `> (numeric)` or
+  ready to read, tag and export. The pivot's timeframe becomes the tables'
+  timeframe on the way; with none set on the pivot, the tables' timeframe
+  is turned off instead, because the pivot counted the whole table. A
+  `> (numeric)` or
   `< (numeric)` filter on a column the grid holds as text can't be carried
   over, since the grid would compare it as text; the button says so
   instead. With the Pivot in a window of its own (see
@@ -274,12 +303,12 @@ tagged in the meantime are counted.
   the rows open in the main window.
 - Several pivots can be open as sub-tabs (`+` at the end of the sub-tabs
   adds one; double-click one to rename it). They are saved in the case,
-  tag filter included, and restored when you come back; **Start fresh** on
-  the restore banner forgets them.
+  tag filter and timeframe included, and restored when you come back;
+  **Start fresh** on the restore banner forgets them.
 
 A pivot reads the whole table, not the grid's current filtered view: the
 grid's filters, search and timeframe don't apply to it, and its tag chips
-are its own. It stops at 16 grouping levels and 20,000 groups per level,
+and timeframe are its own. It stops at 16 grouping levels and 20,000 groups per level,
 and draws at most 60 column groups.
 
 ### first_last
@@ -300,7 +329,7 @@ replaces ("Replaces Timestamp").
 | Zone | What goes in it |
 | --- | --- |
 | **Group rows on** | Up to 6 columns |
-| **Ordered by** | The column that decides first and last; defaults to the table's first datetime column |
+| **Ordered by** | The column that decides first and last; defaults to the table's first datetime column. A datetime column orders by time and a number column by value, as the grid sorts them, and a cell that is neither (blank, `-`) is never first or last unless its group has nothing else |
 | **Include columns** | Columns carried onto each result row |
 | **Total up** | Numeric columns to total per group |
 | **Count unique** | Columns whose distinct values each group counts, blanks left out, as a `Unique count of <column>` column |
@@ -343,7 +372,9 @@ The result's columns are the ordering column, the included columns, any
 picker shows a table's nickname when it has one.
 
 The preview shows 8 groups and follows your changes (**Auto-update**, or
-**Refresh**). **Copy result** copies the whole result as tab-separated text
+**Refresh**). A datetime ordering or included column is shown in the
+case's timestamp format, and copied that way; the description is text and
+reads as written. **Copy result** copies the whole result as tab-separated text
 (up to 20,000 rows). **Create table…** writes it into the case as a new
 table, named `First-Last of <table>` by default (the nickname, if it has one), which you can tag, put on
 the Timeline and export like any other; tick **Add these rows to the
@@ -514,10 +545,17 @@ force one type.
 
 **With this plugin on, every `.log` file you import goes to it**, including
 logs from other systems; one it doesn't recognise is read as type `other`.
-Two kinds of `.log` are still read by Winnow itself: an
-[IIS log](Cases-and-importing.md#iis-web-server-logs), known by its name,
-and a [key=value log](Cases-and-importing.md#fortigate-and-other-fortinet-logs)
-such as FortiGate's, known by its first line. Switch the plugin off for
+Three kinds of `.log` are still read by Winnow itself: an
+[IIS log](Cases-and-importing.md#iis-web-server-logs), known by its name, a
+[key=value log](Cases-and-importing.md#fortigate-and-other-fortinet-logs)
+such as FortiGate's, and a
+[body file](Cases-and-importing.md#body-files-tsk-and-mactime), both known by
+their first line. Its own secure and auth logs go the other way: Winnow
+has a [reader for those](Cases-and-importing.md#linux-secure-logs-and-authlog)
+too, but with this plugin on a file named `secure` or `auth.log` still comes
+here, so the **ESXi / UAC triage** board keeps counting SSH logins from it;
+**Read as** → **Secure log** in the Import window reads one with Winnow's
+reader instead. Switch the plugin off for
 cases where other `.log` files should import some other way.
 
 Each line is read for what it says it holds, the way an
@@ -562,7 +600,10 @@ Tables imported with an earlier version of the plugin keep the shape they
 were imported with; import the logs again for the new columns and
 timestamps. Import the whole bundle as an archive or folder and every log
 becomes a table with the shared columns, which is what lets a board count
-across all of them.
+across all of them. A UAC collection's `bodyfile/bodyfile.txt` isn't a log
+and isn't this plugin's: Winnow reads it as a
+[body file](Cases-and-importing.md#body-files-tsk-and-mactime) whether the
+plugin is on or not.
 
 It also offers a board, **ESXi / Linux host overview** (log lines, log
 types, failed SSH logins, top source IPs, activity over time), under
@@ -571,12 +612,95 @@ the board to a case; click it there to add it. The shipped **ESXi / UAC
 triage** profile turns this plugin on and brings a wider 17-widget board;
 see [Dashboards](Dashboards.md#esxi--uac-triage).
 
+### systemd_journal
+
+Reads a Linux host's systemd journal with no `journalctl`, and no Linux,
+needed. It is pure Python, so it works on an airgapped machine. It adds one
+import format, **systemd journal**, which reads three kinds of file and
+tells them apart by what is in them, not by their names:
+
+| What | Where it comes from |
+| --- | --- |
+| Journal files | `/var/log/journal/<machine-id>/` (or `/run/log/journal/` on a host that keeps no journal on disk): `system.journal`, `user-1000.journal`, the archived `system@….journal`, and the `system@….journal~` journald leaves when it finds a file it can't trust after a crash or a full disk. Both layouts (regular, and the compact one systemd 252 and later writes), and fields compressed with XZ, LZ4 or zstd. |
+| `journalctl -o export` | The lossless stream `systemd-journal-remote` reads. Save it as a `.export` file, or see below for any other name. |
+| `journalctl -o json` | Also `-o json-pretty`, `-o json-seq` and `-o json-sse`. |
+
+journalctl's text output (the default `short`, `short-iso`, `verbose` and
+the rest) is not read by this plugin: it has already dropped fields, and
+the default one has no year. Import it as text, or ask whoever collected it
+for the journal files or `journalctl -o export`.
+
+**Importing.** Drag the journal files, or the whole journal folder, onto
+Winnow, or import a folder or archive (see
+[Cases and importing](Cases-and-importing.md)); `.journal`, `.journal~` and
+`.export` files go to this plugin. A JSON file is claimed by Winnow's own
+[JSON import](Cases-and-importing.md), and a `.txt` by its text import, so
+for journalctl output saved under one of those names, use the **Import
+files…** button beside **systemd journal** in the manager's **What it
+adds** section, which reads any file you pick with this plugin. Winnow's
+own JSON import reads `-o json` output too, but as the raw fields with
+timestamps as microsecond counts, not the columns below.
+
+Every table gets the same first six columns, read the way `journalctl`
+prints an entry, so tables from different forms and different files line
+up:
+
+| Column | What it holds |
+| --- | --- |
+| `Timestamp (UTC)` | When the entry was logged, as `YYYY-MM-DD HH:MM:SS.ffffff` in UTC. As journalctl shows it: the time the program says it logged the message (`_SOURCE_REALTIME_TIMESTAMP`) when the entry has one, otherwise when journald received it (`__REALTIME_TIMESTAMP`). |
+| `Hostname` | `_HOSTNAME`. |
+| `Identifier` | `SYSLOG_IDENTIFIER`, or `_COMM` when there is none: the name journalctl prints before the PID (`sshd`, `sudo`, `kernel`). |
+| `PID` | `_PID`, or `SYSLOG_PID` when there is none. |
+| `Priority` | `PRIORITY` by name: `emerg`, `alert`, `crit`, `err`, `warning`, `notice`, `info` or `debug`. A value outside 0 to 7 is kept as written. |
+| `Message` | `MESSAGE`. |
+| `_BOOT_ID`, `_SYSTEMD_UNIT`, `_CMDLINE`, … | A column per field the file's entries carry, named as logged (see `man systemd.journal-fields`). The fields an analyst reaches for first come first, in a fixed order (`_BOOT_ID`, `_SYSTEMD_UNIT`, `_TRANSPORT`, `_UID`, `_COMM`, `_EXE`, `_CMDLINE`…), and the rest follow alphabetically. `_BOOT_ID` is in every table. |
+| `__REALTIME_TIMESTAMP`, `__MONOTONIC_TIMESTAMP`, `__SEQNUM`, `__SEQNUM_ID`, `__CURSOR` | The entry's own metadata, as `journalctl -o export` writes it: microseconds since 1970, microseconds since boot, the sequence number and its ID, and the cursor. |
+| `Offset` | In a table read from a journal file, where the entry starts in the file, in bytes, for a hex editor. |
+
+`MESSAGE`, `_HOSTNAME` and `PRIORITY` get no columns of their own, since
+`Message`, `Hostname` and `Priority` hold them. Every other field keeps its
+column, including the ones the first six fall back on. A value that isn't
+UTF-8 keeps its other bytes as `\xNN`; a field an entry carries more than
+once keeps every value, one per line; and a value over 1 MiB (a core dump
+stored in the journal, usually) keeps its first 1 MiB and says it was cut.
+In JSON output, journalctl writes `null` for a value over 4096 bytes unless
+it was run with `--all`; that cell says so.
+
+**A damaged journal still reads.** Entries are found by walking the file
+from start to end rather than by following its indexes, so a journal cut
+short, a `.journal~`, or one with a damaged stretch gives every entry that
+is still there: a damaged stretch is skipped and reading carries on after
+it. A file journald still had open when it was collected (the live
+`system.journal` of a running host) reads too, including entries written
+after its header was last updated. **Case ▾ → Log…** says what happened:
+that the file was still open, how many entries its header counts against
+how many could be read, which bytes were skipped, where a cut-short copy
+ends, and when the file sets format flags from a newer systemd than the
+plugin knows.
+
+The rows of a journal file are in the order journald wrote them; sort by
+`Timestamp (UTC)` to put several files in time order, or
+[merge](Working-with-tables.md#merging-tables) them. A table is recognized as the
+**systemd journal** header set, so a tagged entry reads as its message,
+identifier, priority and host in the
+[Timeline](Timeline-search-and-watchlist.md).
+
+It also offers a board, **Linux journal overview**, under **Dashboards →
+Library** in the sidebar: how many entries, SSH logins accepted and failed,
+sudo commands, entries of priority `err` or worse, kernel messages, the
+boots oldest first, entries by priority and by identifier, and activity
+over time. It counts across every journal table in the case, and each
+number opens the entries it counted. Switching the plugin on doesn't add
+the board to a case; click it there to add it.
+
 ### top_values
 
 A **Top values** button on the grid's toolbar opens a panel between the
 toolbar and the grid listing the ten most common values of a column you
 choose, counted over the rows in the current view, so it follows your
-filters and search. Click a value to copy it. Whether the panel is open is
+filters and search. A timestamp reads as the grid shows it: in the case's
+format, or in the one picked on that column. Click a value to copy it as
+shown. Whether the panel is open is
 remembered in this browser.
 
 ### claude_assistant

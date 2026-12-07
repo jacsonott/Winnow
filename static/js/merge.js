@@ -449,6 +449,13 @@ export function openMergeBuilder(opts = {}) {
       const cn = el('td', 'cn', c.name);
       if (c.source_column) cn.append(el('span', 'mb-added', 'added'));
       else cn.append(el('span', 'mb-ty', c.type));
+      // A column derived in Winnow comes along like the file's own,
+      // empty in the tables that don't derive it.
+      if (c.derived) {
+        const d = el('span', 'mb-added', 'derived');
+        d.title = 'A derived column, made in Winnow rather than read from the file';
+        cn.append(d);
+      }
       if (c.dropped) cn.title = 'Left out: not every table has this column';
       tr.append(cn);
       for (const m of res.members) {
@@ -579,6 +586,28 @@ export const PLASO_IMPORT_EXTENSIONS = ['.plaso'];
    winnow/archive.py); .gz covers .tar.gz and bare rotated logs alike. */
 export const ARCHIVE_IMPORT_EXTENSIONS = ['.zip', '.tar', '.tgz', '.gz', '.bz2', '.xz', '.tbz2', '.txz'];
 
+/* A gzipped SINGLE file — events.json.gz, auth.log.1.gz, what an analyst
+   is sent when a log was too big to mail — is read as the file INSIDE it
+   (the server decompresses a copy: winnow/gzipped.py), so it is routed by
+   the name inside it: `.json.gz` is JSON, `u_ex240501.log.gz` an IIS log,
+   `messages.gz` one line per row. The twin of gzipped.inner_name, and the
+   one rule that matters here: a TARBALL (.tar.gz, .tgz) is many files,
+   not one, and stays the archive flow's — as does a bare `.gz` whose
+   content turns out to be a tar, which only the server can see
+   (/api/ingest/recognise says so for a file read in place). */
+export const GZIP_IMPORT_EXTENSION = '.gz';
+
+export function gzipInner(filename) {
+  const base = String(filename || '').split(/[\\/]/).pop();
+  if (!base.toLowerCase().endsWith(GZIP_IMPORT_EXTENSION)) return null;
+  const inner = base.slice(0, -GZIP_IMPORT_EXTENSION.length);
+  return !inner || inner.toLowerCase().endsWith('.tar') ? null : inner;
+}
+
+/* The name a file is routed by: the name inside a gzipped single file,
+   else its own. */
+export const importRoutingName = (filename) => gzipInner(filename) || filename;
+
 export function extOf(filename) {
   const i = filename.lastIndexOf('.');
   return i === -1 ? '' : filename.slice(i).toLowerCase();
@@ -666,21 +695,99 @@ export function looksLikeUtmp(head, size) {
   return false;
 }
 
+/* Body files (TSK's fls -m, UAC's bodyfile.txt, Volatility's
+   --output=body) by name: mirrors winnow/bodyread.py's name_says.
+   bodyfile, bodyfile.txt, anything.body, and an archive expansion's
+   second copy (bodyfile (2).txt). */
+const BODYFILE_NAME = /^(?:bodyfile(?: \(\d+\))?(?:\.txt)?|.+\.body)$/i;
+/* The folder-import chip that stands for them (store.BODYFILE_IMPORT_TYPE). */
+export const BODYFILE_IMPORT_TYPE = 'bodyfile';
+
+export function bodyfileNamed(filename) {
+  return BODYFILE_NAME.test(filename.split(/[\\/]/).pop());
+}
+
+/* A body file under any other name is recognized by its first line: the
+   twin of bodyread.looks_like and is_line. MD5|name|inode|mode|UID|GID|
+   size|atime|mtime|ctime|crtime — the MD5 hex (often just 0), the name
+   anything (a pipe included: the nine fields after it are the line's
+   last nine), the IDs, size and times numbers, a time "-" or empty when
+   unknown. A TSK 2.x line, whose sixteen fields would pass for 3.x's
+   one or two columns off, is not one (BODYFILE_TSK2). Asked about the
+   same files a key=value log is (kvCandidate). */
+const BODYFILE_HEX = /^[0-9A-Fa-f]*$/;
+const BODYFILE_T = '(?:-?\\d+(?:\\.\\d+)?|-|)';
+const BODYFILE_TAIL = new RegExp(`^[^|]*\\|[^|]*\\|-?\\d*\\|-?\\d*\\|-?\\d*\\|${BODYFILE_T}\\|${BODYFILE_T}\\|${BODYFILE_T}\\|${BODYFILE_T}$`);
+const BODYFILE_TSK2 = /^[0-9A-Fa-f]*\|[^|]*\|[^|]*\|[^|]*\|\d+\|[^|]*[-rwxsStT]{9}\|\d+(?:\|-?\d+){9}$/;
+
+export function isBodyfileLine(line) {
+  const p = line.indexOf('|');
+  if (p < 0) return false;
+  const md5 = line.slice(0, p);
+  if (md5 !== '0' && !BODYFILE_HEX.test(md5)) return false;
+  const rest = line.slice(p + 1);
+  const parts = rest.split('|');
+  if (parts.length < 10) return false;
+  const name = parts.slice(0, parts.length - 9).join('|');
+  if (!BODYFILE_TAIL.test(rest.slice(name.length + 1))) return false;
+  return !(name.includes('|') && BODYFILE_TSK2.test(line));
+}
+
+/* A header line above the first file (MD5|name|...|crtime, or the same
+   eleven under other names): the twin of bodyread.header_names. The file
+   is a body file when the line after it is one. */
+const BODYFILE_HEADER_NAME = /^[A-Za-z_][\w .()/-]*$/;
+export function isBodyfileHeader(line) {
+  const names = line.replace(/^\ufeff/, '').split('|').map((n) => n.trim());
+  return names.length === 11 && /md5|hash/i.test(names[0]) && names.every((n) => BODYFILE_HEADER_NAME.test(n));
+}
+
+export function looksLikeBodyfile(text) {
+  let header = false;
+  for (const raw of text.split('\n', 64)) {
+    const line = raw.trim().replace(/^\ufeff/, '');
+    if (!line) continue;
+    if (!header && isBodyfileHeader(line)) { header = true; continue; }
+    return isBodyfileLine(line);
+  }
+  return false;
+}
+
+/* Linux authentication logs by name: mirrors winnow/secureread.py's
+   name_says. secure and auth.log, what logrotate leaves (secure-20240505,
+   secure.1, auth.log.1, auth.log.2.old) and an archive expansion's " (N)",
+   before the extension or the rotation suffix (auth (2).log). Unlike the
+   other names here, a plugin's claim outranks this one (queueItem asks
+   pluginFormatFor first, and pluginFormatFor does not stop for it), so
+   with esxi_logs on these stay the plugin's. */
+const SECURE_LOG_NAME = /^(?:secure(?: \(\d+\))?|auth(?: \(\d+\))?\.log(?: \(\d+\))?)(?:[.-](?:\d+|old))*(?: \(\d+\))?$/i;
+/* The folder-import chip that stands for them (store.SECURE_IMPORT_TYPE). */
+export const SECURE_IMPORT_TYPE = 'secure';
+
+export function secureLogNamed(filename) {
+  return SECURE_LOG_NAME.test(filename.split(/[\\/]/).pop());
+}
+
 export function importKindFor(filename) {
+  // A gzipped single file is routed as the file inside it (gzipInner);
+  // a tarball keeps its own name and falls out as 'archive' below.
+  const name = importRoutingName(filename);
   // Before the extension checks: an IIS log's .log says nothing, and a
-  // wtmp has no extension at all.
-  if (iisLogFormat(filename)) return 'iis';
-  if (utmpFileKind(filename)) return 'utmp';
-  if (SQLITE_IMPORT_EXTENSIONS.includes(extOf(filename))) return 'sqlite';
-  if (XLSX_IMPORT_EXTENSIONS.includes(extOf(filename))) return 'xlsx';
-  if (PLASO_IMPORT_EXTENSIONS.includes(extOf(filename))) return 'plaso';
-  if (ARCHIVE_IMPORT_EXTENSIONS.includes(extOf(filename))) return 'archive';
-  const ext = extOf(filename).slice(1); // drop the leading '.' — json/jsonl/ndjson below are bare
+  // wtmp, a bodyfile or a secure log has no extension at all.
+  if (iisLogFormat(name)) return 'iis';
+  if (utmpFileKind(name)) return 'utmp';
+  if (bodyfileNamed(name)) return 'bodyfile';
+  if (secureLogNamed(name)) return 'secure';
+  if (SQLITE_IMPORT_EXTENSIONS.includes(extOf(name))) return 'sqlite';
+  if (XLSX_IMPORT_EXTENSIONS.includes(extOf(name))) return 'xlsx';
+  if (PLASO_IMPORT_EXTENSIONS.includes(extOf(name))) return 'plaso';
+  if (ARCHIVE_IMPORT_EXTENSIONS.includes(extOf(name))) return 'archive';
+  const ext = extOf(name).slice(1); // drop the leading '.' — json/jsonl/ndjson below are bare
   if (ext === 'json' || ext === 'jsonl' || ext === 'ndjson') return 'json';
   // Anything no built-in claims is raw text — one line per row (see
   // Store.ingest_text): auth.log.1, hostd.log, an extensionless dump.
   // Plugin formats are consulted before this by queueItem.
-  return RECOGNIZED_IMPORT_EXTENSIONS.includes(extOf(filename)) ? 'csv' : 'text';
+  return RECOGNIZED_IMPORT_EXTENSIONS.includes(extOf(name)) ? 'csv' : 'text';
 }
 
 /* Key=value logs (FortiGate's, and the other Fortinet products') have no

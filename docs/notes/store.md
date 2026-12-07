@@ -93,6 +93,13 @@ see [docs/notes/README.md](README.md) for the whole set.
   as `ts_range`, a half-open `[start, end)` only the drag wrote; an
   analyst typing an end means that second included, as on the grid.
   Lines with no time are out while either end is set.
+  The answer's `tagged_tables` is every real table's tagged row count,
+  any tag, switched off or not, read in the pass that picks the tables
+  the build unions. It is what the tab lists its tables from (the table
+  chips, "N of M tables"): the page's own `S.sources` counts are only as
+  new as its last listing, and a table first tagged after that had lines
+  on the Timeline and no chip to switch it off (docs/notes/ui.md,
+  `syncTimelineTables`).
   `tests/test_timeline_overview.py`.
   **The rows around a finding** (`context`, a half-open `[start, end)`)
   add a branch per table with a timestamp, tagged or not, selecting its
@@ -530,6 +537,29 @@ see [docs/notes/README.md](README.md) for the whole set.
   - **NULL and '' are one value** (`IFNULL(col, '')` in the key): a
     merge reads a column a member lacks as NULL while another member has
     '', and both are an empty cell to the analyst.
+  - **The tag filter is applied after it, to the rows kept** — the one
+    filter that is. `_compile_where(tags=not dedupe)` leaves it out and
+    the dedupe branches add `_compile_tag_filter` back on the outside: on
+    a single table the same uncorrelated `rid [NOT] IN (SELECT rid FROM
+    row_tags WHERE source_id=?)` beside the `rid IN (keep)`; on a merge a
+    correlated `[NOT] EXISTS` on row_tags' primary key against
+    `kept.<member id>, kept.rid`, since the kept rows come from every
+    member and no single source id can be bound. Why: tags are not data,
+    the analyst puts them on the row the grid shows. With the tag filter
+    inside the GROUP BY's WHERE, "No tags" (or an excluded tag) dropped
+    the tagged row kept from a set before the dedupe ran, the next copy
+    became the set's first, and the event the analyst had just tagged
+    came back as untagged — every one of them, after tagging the whole
+    view. Applied after, a tag filter only ever narrows the deduplicated
+    rows and agrees with the ribbon (`tag_counts_in_view` counts the
+    view). The price: a tag on a *hidden* copy doesn't count (a copy
+    tagged while duplicates showed, under an untagged first copy, is
+    not found by its tag with the toggle on), and a tag filter no longer
+    shrinks the GROUP BY, so a narrow one ("tag = X") costs what the
+    dedupe alone does — measured 0.11 s → 0.52 s on 400k rows, the same
+    0.58 s as no tag filter. Everything else (column filters, search,
+    timeframe, Hide empty rows) still runs first: those test data, and a
+    filter on a hidden column is meant to find the copy that matches.
   - **Never cached as an unfiltered merge view** (`not dedupe` in the
     `_merge_view_cache` condition): the cache key is the SELECT text, and
     a dedupe on a derived column changes under the same text when it is
@@ -562,7 +592,9 @@ see [docs/notes/README.md](README.md) for the whole set.
   11-14 s on 4.3M MFTECmd rows, against about 0.8 s with the index. It
   costs 2.4 s of import on the EvtxECmd table. Only the first: a table
   with several timestamps (MFT has eight) would pay for each, and the
-  others build on first use as before. `tests/test_shape_indexes.py`.
+  others build on first use as before. And only when its text is time
+  order (ISO): a US-dated column sorts through an expression no index
+  serves (see the datetime-sort entry below). `tests/test_shape_indexes.py`.
 - **A merge's view build selects only what it sorts on.** Each member's
   branch of the `UNION ALL` projects its member id, `rid` and the sort
   columns, never the merge's whole column list. It used to project every
@@ -859,9 +891,10 @@ see [docs/notes/README.md](README.md) for the whole set.
   the timeframe takes the member as having that column and reads NULL.
   `_ensure_purpose_index_building` builds under the member's own spelling
   (`_table_own_spelling`) and skips a member that lacks the column. A
-  derived column is the exception that still needs every member: one is
-  made on the merge by making it on each member, so `add_derived_column`
-  and the previews before it refuse an input only some members have.
+  derived column made on the merge is made on every member, reading
+  an input a member lacks as empty (`_input_ref`, docs/notes/derived.md);
+  one made on a single member shows on the merge under "Keep every
+  column", empty in the other members' rows, as a file column does.
 - Column types are **inferred from a 500-row sample and stored as metadata only**;
   every value is stored TEXT. Don't "fix" this by typing the columns — mixed-type
   forensic CSVs then silently coerce, and evidence fidelity matters more than
@@ -873,6 +906,116 @@ see [docs/notes/README.md](README.md) for the whole set.
   out `NULL` instead — it sorts to one edge and drops out of `>`/`<` filters
   instead of quietly blending in as real data. Any new numeric comparison/sort
   should go through this helper, not a raw CAST.
+- **A column of numbers is a number column even with "-" in it, and even
+  when its first 500 rows are empty.** Reported as "integers treated as
+  strings": file sizes and requests' bytes in and out sorting 10 before
+  9, and it was three things, all at import.
+  - **Placeholders** (`NO_VALUE`: `-`, `N/A`, `null`, `None`, `(empty)`…,
+    after strip/lower; `_has_value`). `infer_type` used to need every
+    non-blank cell to match NUM_RE, so one `-` in the sample (W3C and
+    NCSA logs write it for a byte count when nothing was sent, Zeek for
+    any unset field) made the whole column text. Now it needs every cell
+    *with a value* to, and at least one. Safe because `_numeric_expr`
+    already reads those cells as NULL, which is where a non-number in a
+    number column has always gone. A column of nothing but placeholders
+    stays text (IIS's `cs-username`, NCSA's `Remote log name`).
+    `_infer_derived_type` follows the same rule in SQL
+    (`_sql_has_value`), as it follows infer_type's.
+  - **Nothing in the sample** (`_type_past_sample`). A column empty for
+    all of the first SAMPLE_ROWS rows was text however full of numbers
+    it was after them: a FortiGate log's traffic keys behind its event
+    lines, an IIS log's second `#Fields:` line, a late JSON key. Such a
+    column is typed from TYPE_PROBES (32) runs of TYPE_PROBE_ROWS (256)
+    rows spread evenly over the rest of the table, the last ending at its
+    last row: each run an O(log n) rid range, so ~8,000 rows whatever the
+    table's size. A scan of the column instead is a pass over a 25 GB
+    case file for every always-empty column, and a sample a few hundred
+    rows deep still misses the traffic lines. **Only ever to number**: a
+    datetime found this way stays text, because the first datetime column
+    is the one the Timeline, the histogram and the import's sort index
+    read a table by, and a column first filled thousands of rows down
+    must not take that from the one the sample found. It runs after the
+    last batch commits, on a reader (no writer transaction is open
+    there), in every inferring path: ingest_csv, the two-pass line
+    readers (IIS, key=value), ingest_sqlite_table, ingest_xlsx_sheet,
+    ingest_json and ingest_rows. A reader's declared type and the
+    analyst's preview choice are `fixed` and never looked at.
+  - **NUM_RE's shape.** It took `-12` and `3.5` only; now also spaces
+    either side, a leading `+` and an exponent (`1.5E+09`, which Excel and
+    `str(float)` write for a big value): exactly the text SQLite's CAST
+    reads in full, so every CAST gated on it — `_numeric_expr`, pivot's
+    `_numeric`, first_last's (which now imports it instead of keeping a
+    copy) — still agrees with inference on what each cell is worth.
+    **No digit grouping**: CAST reads `1,024` as 1.0, so it would need a
+    REPLACE in every gated CAST, the plugins' included, and in a log
+    `80,443` is a list of ports as often as it is a number.
+  - **Tables imported before all this** are typed once more when their
+    case opens (`_retype_number_columns`, a thread like the derived typing
+    pass, joined by close()). Only text -> number, only kinds whose
+    columns are inferred (`NUMBER_RETYPE_KINDS`: csv, json, sqlite, xlsx,
+    iis, kv — bodyfile, secure, plaso and utmp declare every type, and a
+    plugin's or the SQL pane's `rows` table may have declared some with
+    nothing recorded to say which), and only a column typed by inference:
+    not one the ingest record's `column_types` names, not a TEXT_KEYS key,
+    and not one the OLD rule would itself have typed a number or a
+    datetime (`_said_text`, which keeps `_OLD_NUM_RE` for exactly this):
+    a column stored text that the old rule calls a number was declared
+    text by something. Merges compute their types from their members, so
+    they follow; a table saved from a view or the SQL pane (`origin` set)
+    keeps the types it was saved with. The case records `NUMBER_TYPING_UPGRADE` in
+    `case_upgrades` when every table has been looked at; a table that
+    fails to read leaves it unrecorded, so the next open tries again. A
+    table of its own, not a `case_settings` key: those are the analyst's
+    settings, `/api/case_settings` hands every one to the page, and a fresh
+    case is supposed to answer `{}`. A new name if the rule changes again
+    runs the pass again. tests/test_number_columns.py.
+- **A datetime column whose text is not time order sorts by time, not by
+  its text** (`_time_sort_columns` → `_sort_keys`). It used to sort as
+  `col COLLATE NOCASE` whatever it held, so a US-dated table, which opens
+  sorted by that column, put `11/3/2026` before `12/1/2025`; changing the
+  display format changed nothing, and deriving a column (canonical ISO)
+  was the only way out. Such a column now sorts by
+  `ts_normalize_sql(col)`, then by its raw text: the text breaks ties
+  inside a second (fractions sit at the same offset in one format and
+  compare like decimals) and orders the values that don't parse, which
+  have a NULL key and so sort to one edge, as `_numeric_expr`'s NULLs do.
+  Every sort site goes through `_sort_keys` — `_compile_order` (single
+  table, the filtered and dedupe merge shapes, `spec_sql`),
+  `_compile_merge_order` (the unfiltered merge's compound) — so the SQL
+  pane's "open this filter" query orders exactly as the grid does. For a
+  merge that query is a `UNION ALL`, whose own ORDER BY may only name its
+  result columns ("1st ORDER BY term does not match any column"), so
+  `spec_sql` sorts the union from outside whenever a key is an
+  expression. A number sort had been failing there all along.
+  `group_summary`'s order-by-value on stored values (Copy unique values)
+  uses the same keys.
+  - **ISO columns are left on the text sort**, because that is already
+    time order and the import's COLLATE NOCASE index serves it: 1M ISO
+    rows sort in 0.08 s from the index, where the time key costs 2.3 s
+    (2.0 s of it TS_NORMALIZE, a Python call per row, so it is the same
+    cost for every non-ISO shape). The test is `_text_sorts_by_time`:
+    every value at both ends of the table (`_TIME_SORT_SAMPLE` rows by
+    rid each way) starts with a `YYYY-MM-DD` date and none has a
+    one-digit hour (`_ONE_DIGIT_HOUR_GLOB`: "2026-06-23 9:05:00" sorts
+    after "2026-06-23 10:00:00" as text). A sample, not
+    `_column_is_date_led`'s exact scan: that is a full read of a column
+    no index may cover yet, ahead of the first sort, when the column's
+    type was itself guessed from 500 rows. Both ends, so two exports
+    appended into one file are caught. Cached per (table, column) for
+    the Store's life, as `_date_led` is. A derived column is never asked
+    (canonical by construction).
+  - **A merge sorts by time if any member's copy needs it**: one ORDER BY
+    orders every member's rows against each other, so an ISO member and
+    a US member can only meet on the normalized key. Each member is
+    judged on its own column (`_member_column`), skipping members that
+    lack it or derive it.
+  - **No sort index for such a column.** build_view leaves time-sorted
+    columns out of `sort_cols`, and `_build_import_indexes` skips the
+    first datetime column's index when its text is not time order: no
+    index serves the expression, so it was import time spent for
+    nothing. A faster sort for big US-dated tables would need the key in
+    SQL (as ts_normalize_sql does for ISO) or materialised; neither is
+    done. `tests/test_timestamp_sort.py`.
 - Grouping (`group_summary`) buckets a `datetime` column by calendar day via
   a registered SQL function, `DAY_BUCKET(x)` (Python `_day_bucket`, same
   ISO/US shapes `DATE_RE` and `tsformat.js`'s `parseTimestamp` already recognize) —

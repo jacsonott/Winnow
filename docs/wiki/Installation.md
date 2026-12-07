@@ -27,7 +27,7 @@ box.
 
 Releases are published on GitHub at
 <https://github.com/jacsonott/Winnow/releases>, tagged `v0.1.0` through
-`v0.4.3` so far. Download **Source code (zip)** from the latest one and unzip
+`v0.5.0` so far. Download **Source code (zip)** from the latest one and unzip
 it wherever you want Winnow to live. That folder is the install: Winnow keeps
 its settings, plugins and (by default) your cases inside it, which is why
 updating is done in place rather than by replacing the folder (see
@@ -175,6 +175,7 @@ and deletes it when you unregister the last one.
 | --- | --- | --- |
 | `--case FILE` | none (home screen) | Open this case file, creating it if it does not exist. The case is added to the home screen's list. |
 | `--open FILE …` | | Import these delimited text files (CSV, TSV and the like) into the case at startup. Without `--case`, the case is `case.db-winnow` in the current folder. |
+| `--folder NAME` | | Put the `--open` tables in this [table folder](Cases-and-importing.md#choosing-a-table-folder), made if the case has none by that name. A `/` nests: `WS01/EventLogs`. |
 | `--no-fts` | off | Skip the full-text index for the `--open` imports. Import is faster; search falls back to scanning. |
 | `--port PORT` | `8777`, or the next free port | Port to listen on. Without it, a Winnow started while another has 8777 takes the next free port and opens its own window there. With it, Winnow uses that port or stops. |
 | `--host HOST` | `127.0.0.1` | Address to bind. See [Reaching Winnow from another machine](#reaching-winnow-from-another-machine). |
@@ -436,7 +437,7 @@ Winnow afterwards.
 `python update.py --dev` syncs the install to the tip of `develop`, with the
 same backup, protected folders and rollback as a release update. It is
 unreleased code, meant for beta testers. **Settings → Updates** then shows
-the build as `Winnow 0.4.3 — develop build <commit>`, because the version
+the build as `Winnow 0.5.0 — develop build <commit>`, because the version
 number on `develop` is still the last release's. `--dev --check` shows the
 commit it would sync to, and `--dev --download-only` saves it as
 `winnow-develop-<commit>.zip`. To go back to a release, use `--rollback`, or

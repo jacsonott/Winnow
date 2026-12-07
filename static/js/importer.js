@@ -5,11 +5,11 @@ SQLite table picker, folder import, and OS drag-and-drop.
 import { $, api, debounce, dragHas, el, post, toast } from './core.js';
 import { maybeOfferAssociation } from './assoc.js';
 import { openFolderBrowser } from './home.js';
-import { startJobsPoll, uploadWithProgress } from './jobs.js';
-import { ARCHIVE_IMPORT_EXTENSIONS, IIS_FORMAT_LABELS, IIS_IMPORT_TYPE, KV_PROBE_BYTES, PLASO_IMPORT_EXTENSIONS, RECOGNIZED_IMPORT_EXTENSIONS, SQLITE_IMPORT_EXTENSIONS, UTMP_IMPORT_TYPE, XLSX_IMPORT_EXTENSIONS, extOf, iisLogFormat, importKindFor, kvCandidate, looksLikeKvLog, looksLikeUtmp, utmpFileKind } from './merge.js';
+import { DISK_FULL_STATUS, failureReason, startJobsPoll, uploadWithProgress } from './jobs.js';
+import { ARCHIVE_IMPORT_EXTENSIONS, BODYFILE_IMPORT_TYPE, IIS_FORMAT_LABELS, IIS_IMPORT_TYPE, KV_PROBE_BYTES, PLASO_IMPORT_EXTENSIONS, RECOGNIZED_IMPORT_EXTENSIONS, SECURE_IMPORT_TYPE, SQLITE_IMPORT_EXTENSIONS, UTMP_IMPORT_TYPE, XLSX_IMPORT_EXTENSIONS, bodyfileNamed, extOf, gzipInner, iisLogFormat, importKindFor, importRoutingName, kvCandidate, looksLikeBodyfile, looksLikeKvLog, looksLikeUtmp, secureLogNamed, utmpFileKind } from './merge.js';
 import { renderPluginTabs, renderPluginPanelButtons } from './plugins.js';
 import { fmtBytes } from './tables.js';
-import { loadSources } from './sources.js';
+import { foldersFlattened, loadSources, renderSidebar, revealFolder } from './sources.js';
 import { S } from './state.js';
 import { tableMenuSeg } from './timeframe.js';
 import { confirmDialog, modal, oneAtATime, promptDialog, sideRail, sideRailMatch } from './ui.js';
@@ -49,13 +49,20 @@ export function globMatches(pattern, name) {
 /* The plugin format claiming this filename, or null. Built-in extensions
    win outright — a plugin claiming .csv doesn't hijack default routing; it
    stays reachable through the Plugins modal's explicit per-format picker.
-   So do built-in names: an IIS log is .log, which esxi_logs claims, and a
-   wtmp or btmp is the login-records reader's whatever a pattern says. */
+   So do built-in names: an IIS log is .log, which esxi_logs claims, a
+   wtmp or btmp is the login-records reader's whatever a pattern says, and
+   so is a bodyfile or *.body the body file reader's. A secure log or
+   auth.log is the exception, on purpose: esxi_logs reads those for the
+   ESXi / UAC triage board, so a plugin's claim keeps them (the Read as
+   switch offers the built-in reader instead; secureread.py says why). */
 export function pluginFormatFor(filename) {
-  const base = filename.split(/[\\/]/).pop();
+  // The name inside a gzipped single file, as every router reads it
+  // (importKindFor, server._ingest_kind_for_path): hostd.0.gz is the
+  // esxi_logs plugin's, as hostd.0 is.
+  const base = importRoutingName(filename.split(/[\\/]/).pop());
   const ext = extOf(base);
   if (RECOGNIZED_IMPORT_EXTENSIONS.includes(ext) || SQLITE_IMPORT_EXTENSIONS.includes(ext) || XLSX_IMPORT_EXTENSIONS.includes(ext) || PLASO_IMPORT_EXTENSIONS.includes(ext) || ARCHIVE_IMPORT_EXTENSIONS.includes(ext)) return null;
-  if (iisLogFormat(base) || utmpFileKind(base)) return null;
+  if (iisLogFormat(base) || utmpFileKind(base) || bodyfileNamed(base)) return null;
   return S.pluginFormats.find((f) =>
     (ext && (f.extensions || []).includes(ext))
     || (f.filename_patterns || []).some((p) => globMatches(p, base))) || null;
@@ -128,6 +135,11 @@ export function queueItem(transport, name, fmt = pluginFormatFor(name), kind = i
     : kind === 'plaso' ? { ...transport, name, kind, configured: true }
     // So is a wtmp, btmp or utmp: its record layout is read off its bytes.
     : kind === 'utmp' ? { ...transport, name, kind, configured: true }
+    // And a body file: its eleven fields are fixed, its times always UTC.
+    : kind === 'bodyfile' ? { ...transport, name, kind, configured: true }
+    // A secure log's columns are fixed too; the year of its first line,
+    // which a traditional stamp doesn't carry, is worked out unless set.
+    : kind === 'secure' ? { ...transport, name, kind, year: null, configured: true }
     // An IIS log names its own columns; the preview can still pick another
     // of the three formats (log_format, null = the name's) and set types.
     : kind === 'iis' ? { ...transport, name, kind, log_format: null, column_types: null, configured: false }
@@ -148,15 +160,65 @@ export function queueItem(transport, name, fmt = pluginFormatFor(name), kind = i
    and refused on arrival. Unreadable here means "let the server say". */
 const BINARY_PROBE_BYTES = 8192;
 const PROBE_BYTES = Math.max(BINARY_PROBE_BYTES, KV_PROBE_BYTES);
-async function fileHead(f) {
-  try { return new Uint8Array(await f.slice(0, PROBE_BYTES).arrayBuffer()); } catch { return null; }
+/* How much of a gzipped file is read to get PROBE_BYTES out of it: text
+   compresses several times over, so this is plenty, and it is one slice
+   of a local file either way. */
+const GZIP_PROBE_BYTES = 256 * 1024;
+const GZIP_MAGIC = [0x1f, 0x8b];
+
+/* A gzip stream's first decompressed bytes, or null where this browser
+   has no DecompressionStream (native in Chromium and Firefox — nothing
+   to install, nothing to build, so the airgap rule is kept). What came
+   before a break in a damaged stream is kept: the probes want the start
+   of the file, not a verdict on the whole of it. */
+async function inflateHead(bytes, n) {
+  if (typeof DecompressionStream !== 'function') return null;
+  const out = new Uint8Array(n);
+  let len = 0;
+  const reader = new Blob([bytes]).stream()
+    .pipeThrough(new DecompressionStream('gzip')).getReader();
+  try {
+    while (len < n) {
+      const { value, done } = await reader.read();   // eslint-disable-line no-await-in-loop
+      if (done) break;
+      const take = Math.min(value.length, n - len);
+      out.set(value.subarray(0, take), len);
+      len += take;
+    }
+  } catch { /* damaged or cut short: keep what came before the break */ }
+  reader.cancel().catch(() => {});
+  return out.subarray(0, len);
+}
+
+/* What the content probes below are asked about: a file's first bytes and
+   the size they belong to — from INSIDE a gzipped file, since its own
+   bytes say nothing about the file it holds (a FortiGate log compressed
+   for mailing is still a FortiGate log, and compressed bytes are full of
+   NULs, which is "binary" to headLooksBinary). The size comes from gzip's
+   own trailer, the last four bytes of the file: login records are a whole
+   number of fixed-size records, which is how their layout is read.
+   {head: null} means "unreadable here — let the server say". */
+async function fileProbe(f) {
+  try {
+    const want = Math.max(PROBE_BYTES, GZIP_PROBE_BYTES);
+    const raw = new Uint8Array(await f.slice(0, want).arrayBuffer());
+    if (raw[0] !== GZIP_MAGIC[0] || raw[1] !== GZIP_MAGIC[1]) {
+      return { head: raw.subarray(0, PROBE_BYTES), size: f.size };
+    }
+    const head = await inflateHead(raw, PROBE_BYTES);
+    if (!head || !head.length) return { head: null, size: f.size };
+    const trailer = new Uint8Array(await f.slice(Math.max(0, f.size - 4)).arrayBuffer());
+    const stored = trailer.length === 4
+      ? new DataView(trailer.buffer, trailer.byteOffset, 4).getUint32(0, true) : 0;
+    return { head, size: stored || head.length };
+  } catch { return { head: null, size: f.size }; }
 }
 const utf16Bom = (head) => head.length >= 2 && ((head[0] === 0xFF && head[1] === 0xFE) || (head[0] === 0xFE && head[1] === 0xFF));
 function headLooksBinary(head) {
   if (!head || utf16Bom(head)) return false;
   return head.subarray(0, BINARY_PROBE_BYTES).includes(0);
 }
-/* A file's first bytes as text, for looksLikeKvLog: UTF-16 by its BOM,
+/* A file's first bytes as text, for looksLikeKvLog and looksLikeBodyfile: UTF-16 by its BOM,
    else UTF-8 (a Windows-1252 byte the decoder can't read is not in the
    ASCII the first line is recognised by). */
 function headText(head) {
@@ -170,17 +232,21 @@ export async function queueFiles(files) {
   let bigNamed = null, bigCount = 0;
   const skipped = [];
   for (const f of [...files]) {
-    // A name nothing claims could be a key=value log, which only its first
-    // line says (looks_like_kv_log server-side reads the same bytes).
-    const head = kvCandidate(f.name) ? await fileHead(f) : null;
-    let item = head && looksLikeKvLog(headText(head))
-      ? queueItem({ file: f }, f.name, null, 'kv') : queueItem({ file: f }, f.name);
+    // A name nothing claims could be a key=value log or a body file, which
+    // only its first line says (looks_like_kv_log and looks_like_bodyfile
+    // server-side read the same bytes).
+    let probe = kvCandidate(f.name) ? await fileProbe(f) : null;
+    const head = probe && probe.head;
+    const first = head ? headText(head) : '';
+    let item = head && looksLikeKvLog(first) ? queueItem({ file: f }, f.name, null, 'kv')
+      : head && looksLikeBodyfile(first) ? queueItem({ file: f }, f.name, null, 'bodyfile')
+      : queueItem({ file: f }, f.name);
     if (item.kind === 'text') {
-      const bytes = head || await fileHead(f);
-      if (headLooksBinary(bytes)) {
+      probe = probe || await fileProbe(f);
+      if (headLooksBinary(probe.head)) {
         // A binary no name claims may be login records under another name
         // (wtmp copied out as evidence.bin): only its bytes say so.
-        if (!looksLikeUtmp(bytes, f.size)) { skipped.push(f.name); continue; }
+        if (!looksLikeUtmp(probe.head, probe.size)) { skipped.push(f.name); continue; }
         item = queueItem({ file: f }, f.name, null, 'utmp');
       }
     }
@@ -210,16 +276,19 @@ export async function queuePaths(entries) {
   // No extension gate any more: a name nothing else claims queues as raw
   // text (importKindFor). A binary file is refused by the importer itself,
   // as a job error — the server has the bytes, the browser doesn't. Which
-  // is also why the server is asked which of those are key=value logs
-  // (only the first line says) or login records under another name (only
-  // the records do). Asked once for the lot, and only when one could be;
+  // is also why the server is asked which of those are key=value logs or
+  // body files (only the first line says) or login records under another
+  // name (only the records do). Asked once for the lot, and only when one could be;
   // a failed ask leaves them as their names say.
   const ask = entries.filter((e) => kvCandidate(e.name));
   const byContent = new Map();
   if (ask.length) {
     try {
       const r = await post('/api/ingest/recognise', { paths: ask.map((e) => e.path) });
-      ask.forEach((e, i) => { if (r.kinds[i] === 'kv' || r.kinds[i] === 'utmp') byContent.set(e, r.kinds[i]); });
+      // 'archive' is in the list for one case only: a .gz that holds a
+      // tar under a name that doesn't say so (bundle.gz). Many files, so
+      // it queues as an archive and expands, like any tarball.
+      ask.forEach((e, i) => { if (['kv', 'bodyfile', 'utmp', 'archive'].includes(r.kinds[i])) byContent.set(e, r.kinds[i]); });
     } catch { /* read as their names say */ }
   }
   for (const e of entries) {
@@ -291,34 +360,130 @@ export function fetchPreview(item, fields) {
   // Login records: only the head goes up, so the server is told the size
   // (a whole number of records, or a torn tail).
   if (fields.kind === 'utmp') fd.append('size', String(item.file.size));
+  // A secure log: nor does a head carry the file's date, which the year of
+  // its first line is worked out from (a path preview reads it off the disk).
+  if (fields.kind === 'secure') fd.append('modified', String(item.file.lastModified / 1000));
   for (const [k, v] of Object.entries(fields)) if (v != null) fd.append(k, String(v));
   return api(url, { method: 'POST', body: fd });
 }
 
 export const DELIMITERS = [['auto', 'Auto-detect', null], ['comma', 'Comma', ','], ['tab', 'Tab', '\t'],
-                    ['semicolon', 'Semicolon', ';'], ['pipe', 'Pipe', '|']];
-export const delimKey = (d) => (DELIMITERS.find((x) => x[2] === d) || DELIMITERS[0])[0];
+                    ['semicolon', 'Semicolon', ';'], ['pipe', 'Pipe', '|'], ['space', 'Space', ' ']];
+/* Any other text to split on, typed beside the presets: one character
+   follows the presets' rules (quotes group a field), more than one splits
+   each line as written (store._LiteralRows). For a log no reader claims,
+   whose fields are set off by " | ", " - " or "::". */
+export const CUSTOM_DELIMITER = ['custom', 'Custom', 'Split on characters you type, such as “ | ” or “::”'];
+/* Which button is pressed: Custom once it was chosen, even while what is
+   typed matches a preset (typing "," must not jump to Comma under the
+   caret), and for a delimiter no preset has. */
+export const delimKey = (item) => {
+  if (item.delim_mode === 'custom') return 'custom';
+  const preset = DELIMITERS.find((x) => x[2] === (item.delimiter ?? null));
+  return preset ? preset[0] : 'custom';
+};
 export const delimName = (d) => (DELIMITERS.find((x) => x[2] === d) || ['', JSON.stringify(d)])[1];
+/* A delimiter as the pane and the queue show it: a space as ␣ and a tab
+   as ⇥, since " | " and "|" read the same otherwise. */
+export const showDelim = (d) => String(d).replace(/ /g, '\u2423').replace(/\t/g, '\u21e5');
+/* The delimiter in the queue's hint and the preview's foot line. */
+export const delimHint = (item) => (!item.delimiter ? 'auto-detect'
+  : delimKey(item) === 'custom' ? `custom ${showDelim(item.delimiter)}` : delimName(item.delimiter).toLowerCase());
 
 /* What the side list says under a file's name: how it will be read, as
    the section lists say what is set in a section. */
 export function queueHint(item) {
+  // A gzipped single file says so after how it will be read: the reader
+  // is the inner file's, and that it arrives compressed is the other
+  // thing the analyst wants confirmed at a glance.
+  const inner = gzipInner(item.name);
+  return inner && item.kind !== 'archive' ? `${queueReadingHint(item)} · gzip` : queueReadingHint(item);
+}
+
+export function queueReadingHint(item) {
   const units = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`;
   switch (item.kind) {
     case 'plugin': return (pluginFormatById(item.format_id)?.label || item.format_id) + (item.configured ? ' · options set' : '');
     case 'text': return 'Text · one line per row';
-    case 'iis': return `IIS log · ${IIS_FORMAT_LABELS[item.log_format || iisLogFormat(item.name)] || 'W3C'}`;
+    case 'iis': return `IIS log · ${IIS_FORMAT_LABELS[item.log_format || iisLogFormat(importRoutingName(item.name))] || 'W3C'}`;
     case 'kv': return 'Key=value log · a column per key';
     case 'json': return 'JSON · ' + (item.flatten_mode === 'full' ? 'flattened'
       : item.flatten_mode === 'depth' ? `flattened ${item.flatten_depth} deep` : 'nested kept as JSON');
     case 'sqlite': return 'SQLite · ' + (item.configured ? units(item.tables.length, 'table') : 'pick tables');
     case 'xlsx': return 'Excel · ' + (item.configured ? units(item.tables.length, 'sheet') : 'pick sheets');
     case 'plaso': return 'Plaso · one timeline table';
-    case 'utmp': return `Login records · ${utmpFileKind(item.name) || 'wtmp/btmp/utmp'}`;
+    case 'utmp': return `Login records · ${utmpFileKind(importRoutingName(item.name)) || 'wtmp/btmp/utmp'}`;
+    case 'bodyfile': return 'Body file · a row per file';
+    case 'secure': return 'Secure log · ' + (item.year ? `first line in ${item.year}` : 'a row per line');
     case 'archive': return 'Archive · expands on import';
-    default: return 'Delimited · ' + (item.delimiter ? delimName(item.delimiter).toLowerCase() : 'auto-detect')
-      + (item.has_header === false ? ' · no header' : '');
+    default: return 'Delimited · ' + delimHint(item) + (item.has_header === false ? ' · no header' : '');
   }
+}
+
+/* Which table folder an import files its tables in: the sidebar's folders
+   by path, under "No folder (top level)", and "New folder…", which makes a
+   folder at the top level (as the sidebar's 🗀+ does) and chooses it. Made
+   there and then, not when the import starts, so it is in the sidebar as
+   soon as it is named and a second window sees the same folder.
+
+   One control for both import windows; `get`/`set` say where the choice
+   lives — S.importFolderId for the Import window's queue, which outlives
+   the dialog the way the queue does, and Import a folder's own state.
+   `suggest` is the name the new-folder prompt starts from (the scanned
+   folder's, there). A folder deleted while it was chosen falls back to
+   the top level on the next paint. */
+export const NEW_TABLE_FOLDER = 'new';
+
+export function tableFolderPicker(get, set, { suggest = () => '' } = {}) {
+  const pick = el('select', 'import-into-pick');
+  pick.setAttribute('aria-label', 'Table folder');
+  const shown = () => (get() == null ? '' : String(get()));
+  function paint() {
+    if (get() != null && !S.folders.some((f) => f.id === get())) set(null);
+    const opt = (value, label) => {
+      const o = el('option', null, label);
+      o.value = value;
+      pick.append(o);
+    };
+    pick.replaceChildren();
+    opt('', 'No folder (top level)');
+    for (const f of foldersFlattened()) opt(String(f.id), f.pathLabel);
+    opt(NEW_TABLE_FOLDER, 'New folder…');
+    pick.value = shown();
+    pick.title = pick.selectedOptions[0]?.textContent || '';
+  }
+  pick.onchange = async () => {
+    if (pick.value !== NEW_TABLE_FOLDER) {
+      set(pick.value ? Number(pick.value) : null);
+      pick.title = pick.selectedOptions[0]?.textContent || '';
+      return;
+    }
+    pick.value = shown();   // until there is a folder to show
+    const name = await promptDialog('New folder name:', suggest() || '', { okLabel: 'Create' });
+    if (!name || !name.trim()) return;
+    try {
+      const f = await post('/api/folders', { name: name.trim(), parent_id: null });
+      S.folders = await api('/api/folders');
+      renderSidebar();
+      set(f.id);
+    } catch (e) {
+      toast('Could not create folder: ' + e.message, 6000);
+    }
+    paint();
+  };
+  paint();
+  return { pick, paint };
+}
+
+/* Whether the chosen table folder is still there, asked of the server
+   just before an import starts: deleted in the sidebar, or in another
+   window, since the dialog opened, every file in the queue would be
+   refused one by one with the queue already gone. S.folders is brought up
+   to date on the way, so a repaint drops it. */
+export async function tableFolderStillThere(id) {
+  if (id == null) return true;
+  try { S.folders = await api('/api/folders'); } catch { return true; }  // the import's own answer will say
+  return S.folders.some((f) => f.id === id);
 }
 
 export function openImportModal() {
@@ -348,6 +513,18 @@ export function openImportModal() {
       },
     });
     side.search.placeholder = 'Filter queued files…';
+
+    // Where the tables go, under the files they come from: one choice for
+    // the whole queue, so it sits with the queue rather than in a file's
+    // pane.
+    const into = el('div', 'import-into');
+    const folderPick = tableFolderPicker(() => S.importFolderId, (id) => { S.importFolderId = id; });
+    folderPick.pick.id = 'importFolderPick';
+    const intoLabel = el('label', 'import-into-label', 'Table folder');
+    intoLabel.htmlFor = folderPick.pick.id;
+    into.title = 'The folder in the sidebar the imported tables go in';
+    into.append(intoLabel, folderPick.pick);
+    side.rail.append(into);
 
     const pane = el('div', 'side-pane import-pane');
     const panes = el('div', 'side-panes import-queue');
@@ -420,7 +597,7 @@ export function openImportModal() {
     addLabel.append(addInput);
     const folderBtn = el('button', 'btn ghost', 'Import a whole folder…');
     folderBtn.title = 'Scan a directory (e.g. KAPE output) against extension + glob patterns';
-    folderBtn.onclick = () => openDirectoryImportModal();
+    folderBtn.onclick = () => openDirectoryImportModal({ folderId: S.importFolderId });
     const importAll = el('button', 'btn primary table-menu-close');
     function syncImport() {
       const n = queue().length;
@@ -429,7 +606,7 @@ export function openImportModal() {
       const waiting = queue().filter(needsChoice).length;
       importAll.title = waiting ? `${waiting} file${waiting === 1 ? '' : 's'} still need${waiting === 1 ? 's' : ''} tables or sheets picked` : '';
     }
-    importAll.onclick = () => {
+    importAll.onclick = oneAtATime(importAll, async () => {
       if (!queue().length) return;
       const unpicked = queue().find(needsChoice);
       if (unpicked) {
@@ -440,12 +617,23 @@ export function openImportModal() {
         toast(`Pick which ${unpicked.kind === 'xlsx' ? 'sheets' : 'tables'} to import from ${unpicked.name} first`, 4500);
         return;
       }
+      const folderId = S.importFolderId;
+      if (!(await tableFolderStillThere(folderId))) {
+        folderPick.paint();
+        toast('That table folder has been deleted. Choose another, or none.', 6000);
+        return;
+      }
       const items = queue().slice();
       S.importQueue = [];
+      // Like the queue, the choice is for this import: the next files
+      // dropped in start at the top level again, rather than following
+      // these into a folder nobody chose for them.
+      S.importFolderId = null;
       importSel = null;
       $('modal').hidden = true;
-      importQueued(items);
-    };
+      if (folderId != null) revealFolder(folderId);
+      importQueued(items, folderId);
+    });
     foot.append(pathBtn, addLabel, folderBtn, importAll);
     b.append(foot);
 
@@ -462,7 +650,8 @@ export function buildEmptyQueuePane(pane) {
   box.append(
     el('div', 'import-empty-title', 'Drop files here'),
     el('p', 'fb-help', 'or anywhere on the window — or add them with the buttons below. “Add from this machine…” reads a file where it is, which is the fast way for anything large.'),
-    el('p', 'fb-help', 'CSV and other delimited text, JSON and JSON Lines, SQLite, Excel, Plaso, IIS logs, key=value logs such as FortiGate’s, Linux wtmp and btmp login records, and zip or tar archives each import their own way; any other text file imports one line per row.'));
+    el('p', 'fb-help', 'CSV and other delimited text, JSON and JSON Lines, SQLite, Excel, Plaso, IIS logs, key=value logs such as FortiGate’s, Linux wtmp and btmp login records, Linux secure logs and auth.log, TSK body files, and zip or tar archives each import their own way; any other text file imports one line per row.'),
+    el('p', 'fb-help', 'A single file compressed with gzip — events.json.gz, auth.log.1.gz — is read as the file inside it, by the same reader it would have had uncompressed.'));
   pane.append(box);
 }
 
@@ -473,24 +662,48 @@ export function buildEmptyQueuePane(pane) {
    claims and gets wrong. Delimited and other text can be read as
    key=value pairs, for a key=value log whose first line didn't say so
    (only Fortinet's is recognised), and one that did can be read the other
-   two ways. Login records can be read one line per row, for a file named
-   wtmp that turns out to be text (`last` output saved under the name).
+   two ways. Delimited and other text can be read as a body file too, for
+   an fls listing whose first line didn't say so, and a body file can be
+   read the other two ways (its own pipes, or a line a row). Login records
+   can be read one line per row, for a file named wtmp that turns out to
+   be text (`last` output saved under the name). Delimited and other text
+   can be read as a secure log, for messages or a copy saved under another
+   name, and a secure log or auth.log a plugin claims can be read by the
+   built-in reader instead. A gzipped single file adds one more: Archive,
+   for a tarball under a name that doesn't say so (collection.gz).
    Kinds with no other reading (SQLite, Excel, Plaso, archives) have no
    switch. */
 export function readAsOptions(item) {
   const base = item.queuedAs || item;
+  // A gzipped single file can also be read as an archive, for the one
+  // thing its name can't tell anyone apart from: a tarball called
+  // collection.gz rather than collection.tar.gz. The server says so by
+  // itself for a file read in place (/api/ingest/recognise); for an
+  // upload this switch is the way out.
+  const archive = gzipInner(item.name)
+    ? [['archive', 'Archive', 'Expand it on import and choose from the files it holds']] : [];
   const delimited = ['csv', 'Delimited', 'Split into columns on a delimiter'];
   const lines = ['text', 'One line per row', 'Every line becomes one row in one column, nothing split'];
   const kv = ['kv', 'Key=value', 'A column per key, each line’s values under its own keys (FortiGate and other Fortinet logs)'];
+  const body = ['bodyfile', 'Body file', 'A row per file from an fls -m or mactime body file, its four times in UTC'];
+  const secure = ['secure', 'Secure log', 'Linux /var/log/secure or auth.log: the syslog header split into columns, and the sshd, sudo, su and PAM events read out'];
   switch (base.kind) {
-    case 'csv': case 'text': return [delimited, lines, kv];
-    case 'kv': return [kv, delimited, lines];
-    case 'json': return [['json', 'JSON', 'One row per record, its keys as columns'], lines];
-    case 'iis': return [['iis', 'IIS log', 'Columns named by the log itself'], delimited, lines];
-    case 'utmp': return [['utmp', 'Login records', 'Linux wtmp, btmp or utmp: a row per record'], lines];
-    // A plugin-claimed upload only, as the queue row's "As text" was.
-    case 'plugin': return item.path ? null
-      : [['plugin', pluginFormatById(base.format_id)?.label || base.format_id, 'Read by the plugin that claims this file'], lines];
+    case 'csv': case 'text': return [delimited, lines, kv, body, secure, ...archive];
+    case 'kv': return [kv, delimited, lines, ...archive];
+    case 'bodyfile': return [body, delimited, lines, ...archive];
+    case 'secure': return [secure, delimited, lines, ...archive];
+    case 'json': return [['json', 'JSON', 'One row per record, its keys as columns'], lines, ...archive];
+    case 'iis': return [['iis', 'IIS log', 'Columns named by the log itself'], delimited, lines, ...archive];
+    case 'utmp': return [['utmp', 'Login records', 'Linux wtmp, btmp or utmp: a row per record'], lines, ...archive];
+    // A plugin-claimed upload only, as the queue row's "As text" was; and
+    // a secure log or auth.log, by either transport, can be read by the
+    // built-in reader its name would have had without the plugin.
+    case 'plugin': {
+      const plugin = ['plugin', pluginFormatById(base.format_id)?.label || base.format_id, 'Read by the plugin that claims this file'];
+      const own = secureLogNamed(importRoutingName(item.name)) ? [secure] : [];
+      if (item.path) return own.length || archive.length ? [plugin, ...own, ...archive] : null;
+      return [plugin, ...own, lines, ...archive];
+    }
     default: return null;
   }
 }
@@ -502,13 +715,19 @@ export function readAsOptions(item) {
 export function switchKind(item, to) {
   if (item.kind === to) return;
   if (!item.queuedAs) item.queuedAs = { kind: item.kind, format_id: item.format_id, options: item.options };
-  const reset = { delimiter: null, has_header: true, column_types: null, log_format: null, format_id: null, options: null };
+  const reset = { delimiter: null, delim_mode: null, custom_text: null, has_header: true, column_types: null,
+                  log_format: null, format_id: null, options: null, year: null };
   if (to === 'text') Object.assign(item, reset, { kind: 'text', has_header: false, configured: true });
   else if (to === 'csv') Object.assign(item, reset, { kind: 'csv', configured: true });
   else if (to === 'iis') Object.assign(item, reset, { kind: 'iis', configured: false });
   else if (to === 'kv') Object.assign(item, reset, { kind: 'kv', configured: false });
   else if (to === 'utmp') Object.assign(item, reset, { kind: 'utmp', configured: true });
+  else if (to === 'bodyfile') Object.assign(item, reset, { kind: 'bodyfile', configured: true });
+  else if (to === 'secure') Object.assign(item, reset, { kind: 'secure', configured: true });
   else if (to === 'json') Object.assign(item, reset, { kind: 'json', flatten_mode: 'none', flatten_depth: 1, configured: false });
+  // A gzipped file that turns out to be a tarball: it expands on import
+  // and Import a folder opens on what it held, with nothing to set here.
+  else if (to === 'archive') Object.assign(item, reset, { kind: 'archive', configured: true });
   else if (to === 'plugin') {
     Object.assign(item, reset, { kind: 'plugin', format_id: item.queuedAs.format_id, options: item.queuedAs.options, configured: false });
   }
@@ -523,20 +742,28 @@ export function buildQueueItemPane(pane, item, changed) {
   if (cut > 0) where.append(el('span', 'import-file-dir', '\u200E' + item.path.slice(0, cut) + '\u200E'));
   where.title = item.path || item.name;
   const size = itemSize(item);
+  // A gzipped single file: the size shown is the file on disk, so say the
+  // compression too — it is why a 40 MB file makes a 600 MB table, and
+  // why there is a step before the rows start arriving.
+  const gz = gzipInner(item.name) && item.kind !== 'archive' ? 'gzip · ' : '';
   const how = el('span', 'import-file-how',
-    (size != null ? fmtBytes(size) + ' · ' : '') + (item.path ? 'read in place' : 'uploaded when it imports'));
+    (size != null ? fmtBytes(size) + ' · ' : '') + gz + (item.path ? 'read in place' : 'uploaded when it imports'));
   const fileRow = paneRow('File', where, how);
   fileRow.classList.add('import-folder-row');
   pane.append(fileRow);
 
+  // The pane again from the top, for a change of reader.
+  const rebuild = () => {
+    pane.replaceChildren();
+    buildQueueItemPane(pane, item, changed);
+  };
   const opts = readAsOptions(item);
   if (opts) {
     const seg = tableMenuSeg(opts, () => item.kind, (key) => {
       if (key === item.kind) return;
       switchKind(item, key);
       changed();
-      pane.replaceChildren();
-      buildQueueItemPane(pane, item, changed);
+      rebuild();
     }, 'import-readas');
     pane.append(paneRow('Read as', seg.seg));
   }
@@ -554,14 +781,22 @@ export function buildQueueItemPane(pane, item, changed) {
     foot.replaceChildren(line);
   };
   const note = (text) => settings.append(el('p', 'fb-help import-note', text));
-  const ctx = { item, settings, previewHead, preview, rows, foot, footLine, note, changed };
+  const ctx = { item, pane, settings, previewHead, preview, rows, foot, footLine, note, changed, rebuild };
 
+  // Said once, above whatever the inner file's own settings are: the
+  // preview below is of what is inside the .gz, which is what imports.
+  if (gzipInner(item.name) && item.kind !== 'archive') {
+    note(`Compressed with gzip. It is decompressed when it imports and read as ${gzipInner(item.name)}, `
+         + 'with the settings below; the table says it came from this file.');
+  }
   if (item.kind === 'csv') buildDelimitedSettings(ctx);
   else if (item.kind === 'text') buildLinesSettings(ctx);
   else if (item.kind === 'json') buildJsonSettings(ctx);
   else if (item.kind === 'iis') buildIisSettings(ctx);
   else if (item.kind === 'kv') buildKvSettings(ctx);
   else if (item.kind === 'utmp') buildUtmpSettings(ctx);
+  else if (item.kind === 'bodyfile') buildBodyfileSettings(ctx);
+  else if (item.kind === 'secure') buildSecureSettings(ctx);
   else if (UNIT_KINDS.includes(item.kind)) buildUnitSettings(ctx);
   else if (item.kind === 'plugin') buildPluginSettings(ctx);
   else buildFixedSettings(ctx);
@@ -628,40 +863,101 @@ export const encodingNote = (res) => (res.encoding === 'cp1252' ? ' · not UTF-8
 
 export function buildDelimitedSettings(ctx) {
   const { item, settings } = ctx;
-  const delim = tableMenuSeg(DELIMITERS.map(([k, l]) => [k, l]), () => delimKey(item.delimiter), (key) => {
-    item.delimiter = (DELIMITERS.find((x) => x[0] === key) || DELIMITERS[0])[2];
+  let detected = null;   // what the last preview split on, to start Custom from
+  const delim = tableMenuSeg(DELIMITERS.map(([k, l]) => [k, l]).concat([CUSTOM_DELIMITER]), () => delimKey(item), (key) => {
+    if (key === 'custom') {
+      // Custom starts from what the file is split on now — the detected
+      // pipe becomes " | " with two keystrokes — and comes back with what
+      // was typed in it before.
+      if (item.custom_text == null) item.custom_text = item.delimiter ?? detected ?? '';
+      item.delim_mode = 'custom';
+      item.delimiter = item.custom_text || null;
+    } else {
+      item.delim_mode = null;
+      item.delimiter = (DELIMITERS.find((x) => x[0] === key) || DELIMITERS[0])[2];
+    }
     item.column_types = null;
     item.configured = true;
     delim.paint();
+    syncCustom(key === 'custom');
     ctx.changed();
     reload();
   }, 'import-delims');
+  const custom = el('input', 'import-delim-custom');
+  custom.type = 'text';
+  custom.spellcheck = false;
+  custom.autocomplete = 'off';
+  custom.placeholder = 'Type it, e.g.  |  or ::';
+  custom.setAttribute('aria-label', 'Custom delimiter');
+  custom.title = 'One character splits as the presets do, and quotes group a field. Longer text splits each line '
+    + 'exactly where it appears: quotes are ordinary characters, and a line with more fields than the first '
+    + 'keeps the rest in its last column.';
+  const reloadSoon = debounce(() => reload(), 250);
+  custom.oninput = () => {
+    item.custom_text = custom.value;
+    item.delimiter = custom.value || null;
+    item.column_types = null;
+    item.configured = true;
+    ctx.changed();
+    reloadSoon();
+  };
+  // Hidden rather than taken out, so the row keeps its height and the
+  // preview under it doesn't move when Custom is chosen.
+  function syncCustom(focus) {
+    const on = delimKey(item) === 'custom';
+    custom.style.visibility = on ? 'visible' : 'hidden';
+    if (on && custom.value !== (item.custom_text ?? item.delimiter ?? '')) custom.value = item.custom_text ?? item.delimiter ?? '';
+    if (on && focus) custom.focus();
+  }
+  syncCustom(false);
   const headerLabel = el('label', 'import-check');
   const headerCb = el('input');
   headerCb.type = 'checkbox';
   headerCb.checked = item.has_header !== false;
   headerCb.onchange = () => { item.has_header = headerCb.checked; item.column_types = null; item.configured = true; ctx.changed(); reload(); };
   headerLabel.append(headerCb, document.createTextNode(' First row is headers'));
-  settings.append(paneRow('Delimiter', delim.seg), paneRow('Header', headerLabel));
+  settings.append(paneRow('Delimiter', delim.seg, custom), paneRow('Header', headerLabel));
   ctx.previewHead.append(el('span', 'import-preview-aside', 'Set a column’s type in its heading'));
 
   const reload = previewRunner(ctx, () => fetchPreview(item, { kind: 'csv', delimiter: item.delimiter || null, has_header: item.has_header !== false }), (res) => {
+    detected = res.delimiter;
+    // Only the types the analyst picks are sent (null: the import decides).
+    // Sending the preview's reading of its first rows for every column
+    // overrode the import's own, which reads 500 rows and looks further
+    // into the file for a column those leave empty (store._type_past_sample).
     if (!item.column_types || item.column_types.length !== res.columns.length) item.column_types = null;
-    const types = item.column_types || res.inferred_types.slice();
-    ctx.rows.replaceChildren(previewTable(res.columns, res.sample_rows, (i) => typeSelect(types[i], (ty) => {
-      types[i] = ty;
-      item.column_types = types.slice();
+    const picked = item.column_types ? item.column_types.slice() : res.columns.map(() => null);
+    ctx.rows.replaceChildren(previewTable(res.columns, res.sample_rows, (i) => typeSelect(picked[i] || res.inferred_types[i], (ty) => {
+      picked[i] = ty;
+      item.column_types = picked.slice();
       item.configured = true;
       ctx.changed();
     })));
     const n = res.sample_rows.length;
-    ctx.footLine(`${delimName(res.delimiter)}-delimited${item.delimiter ? '' : ' (detected)'} · ${res.columns.length} columns · first ${n} row${n === 1 ? '' : 's'}${encodingNote(res)}`);
+    const how = !item.delimiter ? `${delimName(res.delimiter)}-delimited (detected)`
+      : delimKey(item) !== 'custom' ? `${delimName(res.delimiter)}-delimited`
+      : `Split on ${showDelim(res.delimiter)}${res.delimiter.length > 1 ? ' as written, quotes not special' : ''}`;
+    ctx.footLine(`${how} · ${res.columns.length} columns · first ${n} row${n === 1 ? '' : 's'}${encodingNote(res)}`);
   });
 }
 
 export function buildLinesSettings(ctx) {
   const { item } = ctx;
   ctx.note('Every line becomes one row, in a single column. Nothing is split, and there is no header row.');
+  // The way to columns for a log no reader claims: Delimited, on Custom,
+  // with the box to type in focused. No header, since a log rarely has
+  // one; the Header box is right there for one that does.
+  const split = el('button', 'btn ghost import-split', 'Split each line on a delimiter…');
+  split.type = 'button';
+  split.title = 'Read this file as Delimited, split on characters you type';
+  split.onclick = () => {
+    switchKind(item, 'csv');
+    Object.assign(item, { delim_mode: 'custom', custom_text: '', delimiter: null, has_header: false });
+    ctx.changed();
+    ctx.rebuild();
+    ctx.pane.querySelector('.import-delim-custom')?.focus();
+  };
+  ctx.settings.append(paneRow('Columns', split));
   previewRunner(ctx, () => fetchPreview(item, { kind: 'text', has_header: false }), (res) => {
     ctx.rows.replaceChildren(previewTable(res.columns, res.sample_rows));
     const n = res.sample_rows.length;
@@ -698,11 +994,11 @@ export function buildIisSettings(ctx) {
   ctx.previewHead.append(el('span', 'import-preview-aside', 'Set a column’s type in its heading'));
 
   const reload = previewRunner(ctx, () => fetchPreview(item, { kind: 'iis', log_format: format() }), (res) => {
-    const given = item.column_types && !Array.isArray(item.column_types) ? item.column_types : {};
-    const types = res.columns.map((c, i) => given[c] || res.inferred_types[i]);
-    ctx.rows.replaceChildren(previewTable(res.columns, res.sample_rows, (i) => typeSelect(types[i], (ty) => {
-      types[i] = ty;
-      item.column_types = { ...given, ...Object.fromEntries(res.columns.map((c, j) => [c, types[j]])) };
+    // Only the columns the analyst sets, as the delimited preview sends them.
+    const picked = { ...(item.column_types && !Array.isArray(item.column_types) ? item.column_types : {}) };
+    ctx.rows.replaceChildren(previewTable(res.columns, res.sample_rows, (i) => typeSelect(picked[res.columns[i]] || res.inferred_types[i], (ty) => {
+      picked[res.columns[i]] = ty;
+      item.column_types = { ...picked };
       item.configured = true;
       ctx.changed();
     })));
@@ -722,11 +1018,11 @@ export function buildKvSettings(ctx) {
   ctx.note('Each key becomes a column, in the order keys first appear; a value’s quotes come off. date and time are joined into a Timestamp column: UTC when every line carries a tz offset, the device’s own clock when not. Text before the first pair is kept in Line prefix, and anything else that isn’t a pair in Unparsed text.');
   ctx.previewHead.append(el('span', 'import-preview-aside', 'Set a column’s type in its heading'));
   previewRunner(ctx, () => fetchPreview(item, { kind: 'kv' }), (res) => {
-    const given = item.column_types && !Array.isArray(item.column_types) ? item.column_types : {};
-    const types = res.columns.map((c, i) => given[c] || res.inferred_types[i]);
-    ctx.rows.replaceChildren(previewTable(res.columns, res.sample_rows, (i) => typeSelect(types[i], (ty) => {
-      types[i] = ty;
-      item.column_types = { ...given, ...Object.fromEntries(res.columns.map((c, j) => [c, types[j]])) };
+    // Only the columns the analyst sets, as the delimited preview sends them.
+    const picked = { ...(item.column_types && !Array.isArray(item.column_types) ? item.column_types : {}) };
+    ctx.rows.replaceChildren(previewTable(res.columns, res.sample_rows, (i) => typeSelect(picked[res.columns[i]] || res.inferred_types[i], (ty) => {
+      picked[res.columns[i]] = ty;
+      item.column_types = { ...picked };
       item.configured = true;
       ctx.changed();
     })));
@@ -756,6 +1052,64 @@ export function buildUtmpSettings(ctx) {
     const total = res.record_count != null ? ` · ${res.record_count.toLocaleString()} record${res.record_count === 1 ? '' : 's'}` : '';
     const torn = res.torn_bytes ? ` · the last ${res.torn_bytes.toLocaleString()} bytes are not a whole record and will be left out` : '';
     ctx.footLine(`Login records · ${res.layout_label}${total} · first ${n}${torn}`, !!res.torn_bytes);
+  });
+}
+
+/* A body file: nothing to choose, since its eleven fields are fixed and
+   its times are seconds since 1970 in UTC, so the pane says what the
+   table will be and previews its first rows with their types. */
+export function buildBodyfileSettings(ctx) {
+  const { item } = ctx;
+  ctx.note('A body file lists a file system one entry to a line: The Sleuth Kit’s fls -m writes one, UAC collects one as bodyfile.txt, and mactime reads one to make a timeline. Each line becomes a row, under the body file’s own headers (MD5, name, inode, mode_as_string, UID, GID, size, atime, mtime, ctime, crtime), or under the names in the file’s header line when it starts with one. The four times are converted from epoch seconds to UTC, and a time the file system didn’t record (0) is left empty. Any line that isn’t a body file line is kept whole in Unparsed line.');
+  previewRunner(ctx, () => fetchPreview(item, { kind: 'bodyfile' }), (res) => {
+    ctx.rows.replaceChildren(previewTable(res.columns, res.sample_rows, (i) => el('div', 'count', res.inferred_types[i])));
+    const n = res.sample_rows.length;
+    const odd = res.unparsed_lines
+      ? ` · ${res.unparsed_lines.toLocaleString()} line${res.unparsed_lines === 1 ? ' isn’t a body file line' : 's aren’t body file lines'} and will be kept in Unparsed line`
+      : '';
+    ctx.footLine(`Body file · first ${n} row${n === 1 ? '' : 's'}${odd}` + encodingNote(res), !!res.unparsed_lines);
+  });
+}
+
+/* A secure log or auth.log: the columns are fixed, so the one thing to
+   choose is the year of the first line, which a traditional syslog stamp
+   (Nov 19 10:43:56) doesn't carry. Left blank, the import works it out
+   from the file's modified date (secureread.first_year), and the preview
+   says which year that came to; from the head of the file alone, so for
+   a longer file the import may settle on another, and the foot says so. */
+export function buildSecureSettings(ctx) {
+  const { item, settings } = ctx;
+  ctx.note('A Linux authentication log: /var/log/secure on Red Hat, CentOS, Rocky and Fedora, /var/log/auth.log on Debian and Ubuntu. Each line becomes a row. The syslog header is split into Timestamp, Host, Process and PID, and what sshd, sudo, su, PAM and the account tools report is read out into Event, User, Source IP, Source port, Auth method, Target user, TTY and Command. Message keeps the rest of the line as logged, and Timestamp (as logged) the stamp as written.');
+  const yearInput = el('input', 'import-depth import-year');
+  yearInput.type = 'number';
+  yearInput.min = '1970';
+  yearInput.max = '2100';
+  yearInput.placeholder = 'auto';
+  yearInput.value = item.year ? String(item.year) : '';
+  yearInput.setAttribute('aria-label', 'Year of the first line');
+  const yearHint = el('span', 'import-file-how import-year-hint', 'of the first line');
+  settings.append(paneRow('Year', yearInput, yearHint));
+  yearInput.oninput = debounce(() => {
+    const y = parseInt(yearInput.value, 10);
+    const ok = y >= 1970 && y <= 2100;
+    if ((ok ? y : null) === item.year) return;
+    item.year = ok ? y : null;
+    ctx.changed();
+    reload();
+  }, 300);
+  const reload = previewRunner(ctx, () => fetchPreview(item, { kind: 'secure', year: item.year }), (res) => {
+    ctx.rows.replaceChildren(previewTable(res.columns, res.sample_rows, (i) => el('div', 'count', res.inferred_types[i])));
+    yearHint.textContent = res.year_from === 'set' ? 'of the first line, as set'
+      : res.year_from === 'modified'
+        ? `of the first line · blank: ${res.syslog_year}, from the file’s modified date`
+          + (res.modified ? ` (${new Date(res.modified * 1000).toISOString().slice(0, 10)})` : '')
+        : 'not needed: these stamps carry their year';
+    const n = res.sample_rows.length;
+    const odd = res.unparsed_lines
+      ? ` · ${res.unparsed_lines.toLocaleString()} line${res.unparsed_lines === 1 ? ' isn’t a syslog line' : 's aren’t syslog lines'} and will be kept whole in Message`
+      : '';
+    const guess = res.year_from === 'modified' && !res.complete ? ' · the year is worked out again from the whole file' : '';
+    ctx.footLine(`Secure log · first ${n} row${n === 1 ? '' : 's'}${odd}${guess}` + encodingNote(res), !!res.unparsed_lines);
   });
 }
 
@@ -971,7 +1325,7 @@ export function buildFixedSettings(ctx) {
    disk, one spool at a time) behind this detached chain while the analyst
    keeps working; each upload resolves into a background ingest job the
    corner panel is already tracking. */
-export async function importQueued(queue) {
+export async function importQueued(queue, folderId = null) {
   // Plugin ingests are synchronous routes that create no background
   // job, so nothing announces the finished source — the jobs poll
   // only refreshes on a job transition. Counted here, refreshed after
@@ -1021,7 +1375,7 @@ export async function importQueued(queue) {
           toast(`Importing ${item.name}…`, 60000);
           await post('/api/ingest/plugin/path', {
             path: item.path, name: item.name, format_id: item.format_id,
-            options: item.options || {},
+            options: item.options || {}, folder_id: folderId,
           });
           pluginOk++;
         } else {
@@ -1031,9 +1385,11 @@ export async function importQueued(queue) {
             has_header: item.has_header !== false,
             column_types: item.column_types || null,
             log_format: item.log_format || null,
+            year: item.year || null,
             flatten_mode: item.flatten_mode || 'none',
             flatten_depth: item.flatten_depth || 0,
             tables: item.tables || null,
+            folder_id: folderId,
           });
           startJobsPoll();
         }
@@ -1044,6 +1400,10 @@ export async function importQueued(queue) {
     }
     const fd = new FormData();
     fd.append('file', item.file);
+    if (folderId != null) fd.append('folder_id', String(folderId));
+    // The spool keeps the picked file's date rather than the upload's (a
+    // secure log's year is worked out from it, as for a file read in place).
+    fd.append('modified', String(item.file.lastModified / 1000));
     if (item.kind === 'plugin') {
       // jobs/upload's start_ingest_job knows csv/json/sqlite only —
       // plugin uploads have their own route, which parses via the
@@ -1054,7 +1414,7 @@ export async function importQueued(queue) {
         await uploadWithProgress('/api/ingest/plugin/upload', fd, item.name);
         pluginOk++;
       } catch (e) {
-        if (!e.cancelled) toast(`Upload failed for ${item.name}: ` + e.message, 6000);
+        if (!e.cancelled) toast(`Upload failed for ${item.name}: ` + failureReason(e.message, e.status === DISK_FULL_STATUS), 6000);
       }
       continue;
     }
@@ -1067,13 +1427,14 @@ export async function importQueued(queue) {
     } else {
       if (item.delimiter) fd.append('delimiter', item.delimiter);
       if (item.log_format) fd.append('log_format', item.log_format);
+      if (item.year) fd.append('year', String(item.year));
       fd.append('has_header', item.has_header ? 'true' : 'false');
       if (item.column_types) fd.append('column_types', JSON.stringify(item.column_types));
     }
     try {
       await uploadWithProgress('/api/ingest/jobs/upload', fd, item.name);
     } catch (e) {
-      if (!e.cancelled) toast(`Upload failed for ${item.name}: ` + e.message, 6000);
+      if (!e.cancelled) toast(`Upload failed for ${item.name}: ` + failureReason(e.message, e.status === DISK_FULL_STATUS), 6000);
     }
   }
   // Same reason as the directory-import loop's identical line: a
@@ -1088,7 +1449,7 @@ export async function importQueued(queue) {
   // roots are announced for a follow-up pass.
   if (expanded.length) {
     for (const r of expanded.slice(1)) toast(`Also expanded to ${r.root} — import it via Case → Import → folder`, 10000);
-    openDirectoryImportModal({ root: expanded[0].root });
+    openDirectoryImportModal({ root: expanded[0].root, folderId });
   }
 }
 
@@ -1193,12 +1554,13 @@ export const CUSTOM_IMPORT = 'custom';
 export const IMPORT_GROUPS = ['Ad hoc', 'Profiles'];
 
 export const defaultImportExtensions = () =>
-  RECOGNIZED_IMPORT_EXTENSIONS.concat(PLASO_IMPORT_EXTENSIONS, [IIS_IMPORT_TYPE, UTMP_IMPORT_TYPE], pluginExtensions());
+  RECOGNIZED_IMPORT_EXTENSIONS.concat(PLASO_IMPORT_EXTENSIONS, [IIS_IMPORT_TYPE, UTMP_IMPORT_TYPE, BODYFILE_IMPORT_TYPE, SECURE_IMPORT_TYPE], pluginExtensions());
 
 /* How a folder-import file type reads on its chip and in a profile's
    search hint: the ones that aren't extensions get words. */
 export const importTypeLabel = (x) => (x === '*' ? 'other text files' : x === IIS_IMPORT_TYPE ? 'IIS logs'
-  : x === UTMP_IMPORT_TYPE ? 'wtmp/btmp/utmp' : x);
+  : x === UTMP_IMPORT_TYPE ? 'wtmp/btmp/utmp' : x === BODYFILE_IMPORT_TYPE ? 'body files'
+  : x === SECURE_IMPORT_TYPE ? 'secure logs' : x);
 
 export function importProfileEntries(profiles) {
   const entries = [{
@@ -1288,6 +1650,13 @@ export async function openDirectoryImportModal(state = {}) {
     extensions: state.extensions || defaultImportExtensions(),
     includeText: state.includeText || '',
     excludeText: state.excludeText || '',
+    // How "other text files" (the * type) are read: one line per row while
+    // this is blank, else split on it, as the Import window's Custom.
+    textDelimiter: state.textDelimiter || '',
+    textHeader: state.textHeader ?? false,
+    // The table folder the tables are filed in (null: the top level); a
+    // subfolder's files go in folders beneath it that mirror the tree.
+    folderId: state.folderId ?? null,
   };
   // Deleted from another window since the state was taken: the list has
   // no row for it, so start from Custom with what was set.
@@ -1323,6 +1692,8 @@ export async function openDirectoryImportModal(state = {}) {
       st.extensions = (p && p.extensions) || defaultImportExtensions();
       st.includeText = p ? (p.include_patterns || []).join('\n') : '';
       st.excludeText = p ? (p.exclude_patterns || []).join('\n') : '';
+      st.textDelimiter = (p && p.text_delimiter) || '';
+      st.textHeader = !!(p && p.text_has_header);
       side.sync();
       syncSettings();
       syncProfileButtons();
@@ -1339,6 +1710,16 @@ export async function openDirectoryImportModal(state = {}) {
     };
     const folderRow = paneRow('Folder', folderPath, browseBtn);
     folderRow.classList.add('import-folder-row');
+
+    // Where the tables go: the folder on disk above, the folder in the
+    // sidebar here. A new one is offered under the scanned folder's name —
+    // a host's triage output, usually, which is what the analyst files by.
+    const intoPick = tableFolderPicker(() => st.folderId, (id) => { st.folderId = id; }, {
+      suggest: () => (st.root || '').split(/[\\/]/).filter(Boolean).pop() || '',
+    });
+    const intoRow = paneRow('Table folder', intoPick.pick);
+    intoRow.classList.add('import-into-row');
+    intoRow.title = 'The folder in the sidebar the tables go in. Files in subfolders go in folders beneath it that mirror the tree.';
 
     const recLabel = el('label', 'import-subfolders');
     const recCb = el('input');
@@ -1357,14 +1738,46 @@ export async function openDirectoryImportModal(state = {}) {
       if (ext === '*') chip.title = 'Any other file that is not binary, imported as raw text — one line per row';
       if (ext === IIS_IMPORT_TYPE) chip.title = 'IIS web server logs, recognised by name: u_ex…, ex…, nc…, in….log';
       if (ext === UTMP_IMPORT_TYPE) chip.title = 'Linux login records, recognized by name: wtmp, btmp, utmp and their rotations (wtmp.1, btmp-20240501)';
+      if (ext === SECURE_IMPORT_TYPE) chip.title = 'Linux authentication logs, recognized by name: secure, auth.log and their rotations (secure-20240505, auth.log.1). A plugin that claims them, such as esxi_logs, keeps them';
+      if (ext === BODYFILE_IMPORT_TYPE) chip.title = 'TSK / mactime body files, recognized by name: bodyfile, bodyfile.txt, *.body (one in a .txt under another name is recognized by its first line)';
       chip.onclick = () => {
         st.extensions = st.extensions.includes(ext)
           ? st.extensions.filter((e) => e !== ext)
           : [...st.extensions, ext];
         chip.setAttribute('aria-pressed', String(st.extensions.includes(ext)));
+        syncTextSplit();
         scheduleScan();
       };
       extRow.append(chip);
+    }
+
+    // How the * type's files are read: one line per row, or split on
+    // what's typed here. Nothing to scan again — it changes how a match
+    // imports, not which files match.
+    const textDelim = el('input', 'import-delim-custom');
+    textDelim.type = 'text';
+    textDelim.spellcheck = false;
+    textDelim.autocomplete = 'off';
+    textDelim.placeholder = 'Blank: one line per row';
+    textDelim.setAttribute('aria-label', 'Split other text files on');
+    textDelim.title = 'Split each line of the other text files on this, as the Import window’s Custom delimiter does. '
+      + 'One character follows CSV rules; longer text splits each line exactly where it appears.';
+    textDelim.oninput = () => { st.textDelimiter = textDelim.value; syncTextSplit(); };
+    const textHeadLabel = el('label', 'import-check');
+    const textHeadCb = el('input');
+    textHeadCb.type = 'checkbox';
+    textHeadCb.onchange = () => { st.textHeader = textHeadCb.checked; };
+    textHeadLabel.append(textHeadCb, document.createTextNode(' First row is headers'));
+    const textSplitRow = paneRow('Split other text on', textDelim, textHeadLabel);
+    textSplitRow.classList.add('import-text-split');
+    // Only the * type's files are read this way, so it's off while that
+    // type is; the header box waits for a delimiter.
+    function syncTextSplit() {
+      const on = st.extensions.includes('*');
+      textDelim.disabled = !on;
+      textSplitRow.classList.toggle('off', !on);
+      textSplitRow.title = on ? '' : 'Turn on other text files to set how they are split';
+      textHeadCb.disabled = !on || !st.textDelimiter;
     }
 
     const patternBox = (caption, placeholder, onText) => {
@@ -1391,7 +1804,7 @@ export async function openDirectoryImportModal(state = {}) {
     // Labels on the first line of what they label, which is two lines.
     typesRow.classList.add('import-top');
     patternRow.classList.add('import-top');
-    settingsBox.append(typesRow, recLabel, patternRow);
+    settingsBox.append(typesRow, recLabel, textSplitRow, patternRow);
 
     // What a profile holds, put on screen — after a pick, and once to start.
     function syncSettings() {
@@ -1399,6 +1812,9 @@ export async function openDirectoryImportModal(state = {}) {
       for (const chip of extRow.children) chip.setAttribute('aria-pressed', String(st.extensions.includes(chip.dataset.ext)));
       includeArea.value = st.includeText;
       excludeArea.value = st.excludeText;
+      textDelim.value = st.textDelimiter;
+      textHeadCb.checked = st.textHeader;
+      syncTextSplit();
     }
 
     /* The preview: the scan's two lists, one at a time, chosen beside the
@@ -1425,7 +1841,7 @@ export async function openDirectoryImportModal(state = {}) {
     previewHead.append(listSeg);
 
     const pane = el('div', 'side-pane');
-    pane.append(folderRow, settingsBox, previewHead, previewBox);
+    pane.append(folderRow, intoRow, settingsBox, previewHead, previewBox);
     const panes = el('div', 'side-panes');
     panes.append(side.rail, pane);
     b.append(panes);
@@ -1588,7 +2004,7 @@ export async function openDirectoryImportModal(state = {}) {
         rec = await post('/api/import_profiles', {
           id: st.profileId, name: name.trim(), extensions: st.extensions,
           include_patterns: patternLines(st.includeText), exclude_patterns: patternLines(st.excludeText),
-          recursive: st.recursive,
+          recursive: st.recursive, text_delimiter: st.textDelimiter || null, text_has_header: st.textHeader,
         });
       } catch (e) { toast('Could not save profile: ' + e.message, 4000); return; }
       toast(`Saved profile "${rec.name}"`);
@@ -1617,6 +2033,12 @@ export async function openDirectoryImportModal(state = {}) {
     importBtn.onclick = oneAtATime(importBtn, async () => {
       const toImport = scanResult.matched.filter((_, i) => checked.has(i));
       if (!toImport.length) return;
+      const folder_id = st.folderId;
+      if (!(await tableFolderStillThere(folder_id))) {
+        intoPick.paint();
+        toast('That table folder has been deleted. Choose another, or none.', 6000);
+        return;
+      }
       // The files are already on the server's disk, so there's no upload
       // phase — each request just *starts* a background job (milliseconds
       // each; the semaphore in Store caps how many ingest at once) and the
@@ -1641,11 +2063,16 @@ export async function openDirectoryImportModal(state = {}) {
           if (fmt) {
             toast(`Importing ${m.rel_path}…`, 60000);
             await post('/api/ingest/plugin/path', {
-              path: m.path, name: base, folder_path, format_id: fmt.id, options: defaultPluginOptions(fmt),
+              path: m.path, name: base, folder_path, folder_id, format_id: fmt.id, options: defaultPluginOptions(fmt),
             });
             pluginOk++;
+          } else if (m.kind === 'text' && st.textDelimiter) {
+            // An other-text file with a delimiter set: delimited, split on it.
+            await post('/api/ingest/jobs/path', {
+              path: m.path, name: base, folder_path, folder_id, kind: 'csv', delimiter: st.textDelimiter, has_header: st.textHeader,
+            });
           } else {
-            await post('/api/ingest/jobs/path', { path: m.path, name: base, folder_path, kind: ['json', 'plaso', 'text', 'iis', 'kv', 'utmp'].includes(m.kind) ? m.kind : 'csv' });
+            await post('/api/ingest/jobs/path', { path: m.path, name: base, folder_path, folder_id, kind: ['json', 'plaso', 'text', 'iis', 'kv', 'utmp', 'bodyfile', 'secure'].includes(m.kind) ? m.kind : 'csv' });
           }
           ok++;
         } catch (e) {
@@ -1653,6 +2080,7 @@ export async function openDirectoryImportModal(state = {}) {
           toast(`Could not queue ${m.rel_path}: ` + e.message, 6000);
         }
       }
+      if (folder_id != null) revealFolder(folder_id);
       if (pluginOk) await loadSources(); // sync plugin imports don't announce themselves through a job
       startJobsPoll();
       $('modal').hidden = true;
