@@ -18,7 +18,7 @@ sections down the left, the chosen one on the right. Along the bottom are
 | --- | --- |
 | **Recent** | Cases opened in the last 30 days, and cases never opened yet, most recently opened first. Each row shows its group as a badge. |
 | **All cases** | Every case, under a heading for each group with its case count, total rows and when it was last opened. Its side entry says how many case files are missing. |
-| *each group* | That group's cases. Groups are listed by when one of their cases was last opened. |
+| *each group* | That group's cases, under the group's folders (see [Group folders](#group-folders)). Groups are listed by when one of their cases was last opened. |
 | **No group** | Cases with no group (shown once there is at least one group). |
 
 Each row is one case: its name, with its notes (or *file not found*)
@@ -44,11 +44,16 @@ the server until you open another one.
 
 **+ New case** opens a dialog with the profiles down the left and the case
 on the right. Give it a **Name**, an optional **Group** (an
-engagement name, say; it gets its own section on the home screen and is
-offered again as you type) and a **Case file path**. The path is filled in
+engagement name, say; it gets its own section on the home screen) and a
+**Case file path**. Clicking in **Group**, or its **▾**, lists the groups
+your cases already use; typing narrows the list, ↓ and Enter or a click
+take one, and Escape closes the list without closing the dialog. A name
+that isn't in the list starts a new group. The path is filled in
 from the name — `ACME Breach` becomes
 `<cases folder>/acme-breach.db-winnow` — until you edit it; **Browse…**
-picks another folder and **New folder…** makes one.
+picks another folder and **New folder…** makes one. Picking a group that
+has a folder moves the path into the group's first folder, and the line
+under the path says so (see [Group folders](#group-folders)).
 
 The list on the left is the profile the case starts with. **None** (chosen
 to begin with) keeps this machine's plugins and adds no boards. Below it
@@ -63,6 +68,46 @@ own plugins on for the case and every other plugin off; see
 **Create case**, or Enter in the **Name**, **Case file path** or a
 variable's box, writes the file, opens the case and applies the profile. A
 required variable left empty is outlined and the case isn't created.
+
+### Group folders
+
+Each case group has a folder, usually the engagement's folder, with the
+case files at the top and the evidence under it, and can have more: a
+share the evidence sits on, a triage folder. They are used in two places:
+
+- **+ New case.** Picking the group in **Group** moves **Case file path**
+  into the group's first folder (`ACME DC01` in ACME becomes
+  `<ACME's folder>/acme-dc01.db-winnow`). The line under the path says
+  which folder it is and offers the group's others, by name, to switch
+  to. If you **Browse…** somewhere else or type a path, yours stays, and
+  the line offers the group's folders to put it back, and **Add this
+  folder to** *group* to make yours one of them. Leaving the group puts
+  the cases folder back.
+- **Importing.** For every case in the group, the folder browser (Import →
+  **Add from this machine…**, and **Browse…** in **Import a folder**) lists
+  the group's folders at the top under **Pinned**, marked *group*, and
+  opens in the first one until you have used another folder. They have no
+  ✕: the group pinned them, not you.
+
+The first folder comes from the group's first case: the folder it is saved
+in, taken when it is created in the group or moved into it. Creating a
+case in a new group says *this folder becomes its folder* under the path.
+It stays put after that: later cases saved elsewhere, or the first case
+leaving the group, don't move it. A group from before group folders takes
+its oldest case's folder.
+
+The group's own section on the home screen lists its folders at the top,
+under **Group folder** (or **Group folders**), with the case that set the
+first one beside it:
+
+| Button | What it does |
+| --- | --- |
+| **Add folder…** | Picks another folder for the group in the folder browser. It is added at the end. |
+| **Start new cases here** | Makes that folder the first, where **+ New case** files the group's cases. The first one is marked *New cases start here*. Shown once the group has two folders. |
+| **Remove** | The group stops using the folder. Nothing on disk changes. With every folder removed, the next case created in the group, or moved into it, gives it its folder again. |
+
+The folders are kept on this machine (the `workspace/` folder), like the
+list of cases and their groups, not in the case files.
 
 **Open existing case file…** takes a path (typed, or **Browse…**) and adds
 the case to this machine's list as it opens it — for a case someone handed
@@ -83,7 +128,7 @@ Each row's **⋯** button, or right-clicking the row, opens its menu:
 | Menu item | What it does |
 | --- | --- |
 | **Open** | Opens the case. |
-| **Edit name, group and notes…** | Changes the name, group and notes on this machine's list. The file keeps its name on disk. |
+| **Edit name, group and notes…** | Changes the name, group and notes on this machine's list. **Group** offers the groups already in use, as in **+ New case**. The file keeps its name on disk. |
 | **Copy case file path** | Copies the full path of the case file. |
 | **Remove from list…** | Forgets the case on this machine; the file is left untouched. |
 | **Delete case file…** | Permanently deletes the case file and everything in it. Going back to the case list leaves the last case open, so deleting that one closes it first; the confirmation says so. Refused for a case open in another Winnow. |
@@ -116,7 +161,9 @@ and it needs as much free disk space as the case file uses.
 **The evidence is never modified.** Files are opened read-only and their
 rows copied. Nothing is written beside a SQLite database either: one with an
 un-checkpointed `-wal` file is copied, with it, to a private temporary
-folder and read there, so those rows are included. The only import that
+folder and read there, so those rows are included. A gzipped file is
+decompressed into a temporary folder and read from there too (see
+[Gzipped single files](#gzipped-single-files)). The only import that
 writes near the evidence is an archive, which expands into a new folder
 beside itself (see [Archives](#archives)).
 
@@ -231,7 +278,9 @@ and the imports run in the background while you work (see
   **Name**, **Modified** and **Size** headings sort it (click one again to
   turn it round). Down the left are places to start from: **Home**, the
   **Cases folder**, **This case’s folder** and the folder you **Last used**,
-  with ☆ to pin any folder you keep going back to. Tick the files, then
+  with ☆ to pin any folder you keep going back to. A case in a group also
+  has its [group's folders](#group-folders) pinned at the top, and the
+  browser opens in the first. Tick the files, then
   **Add N files**. It only works when the browser runs on the same machine
   as Winnow.
 - **Upload from browser…** is the browser's own picker. The file is copied
@@ -242,13 +291,16 @@ and the imports run in the background while you work (see
 Under each file's name the list says how it will be read: *Delimited ·
 auto-detect*, *JSON · nested kept as JSON*, *SQLite · 2 tables*, *Text · one
 line per row* and so on. **Filter queued files…** narrows a long queue, and
-**✕** takes a file off it. The chosen file's pane, from the top:
+**✕** takes a file off it. Under the list, **Table folder** is the sidebar
+folder every queued file's tables go in (see
+[Choosing a table folder](#choosing-a-table-folder)). The chosen file's pane,
+from the top:
 
 | Part | What it holds |
 | --- | --- |
-| **File** | Its name, the folder it is in, its size, and *read in place* (added from this machine) or *uploaded when it imports*. |
-| **Read as** | Only for a file that can be read more than one way: **Delimited**, **One line per row** or **Key=value** for delimited and other text; **JSON** or **One line per row**; **IIS log**, **Delimited** or **One line per row**; **Key=value**, **Delimited** or **One line per row** for a [key=value log](#fortigate-and-other-fortinet-logs); **Login records** or **One line per row** for [Linux login records](#linux-login-records-wtmp-btmp-utmp); a plugin's format or **One line per row** for an uploaded file a plugin claims. |
-| Settings | The reader's own: **Delimiter** and **Header**, JSON's **Nested objects**, an IIS log's **Format**, a plugin format's options. Plaso files, login records, key=value logs and archives have none. |
+| **File** | Its name, the folder it is in, its size, *gzip* for a [gzipped single file](#gzipped-single-files), and *read in place* (added from this machine) or *uploaded when it imports*. |
+| **Read as** | Only for a file that can be read more than one way: **Delimited**, **One line per row**, **Key=value** or **Body file** for delimited and other text; **JSON** or **One line per row**; **IIS log**, **Delimited** or **One line per row**; **Key=value**, **Delimited** or **One line per row** for a [key=value log](#fortigate-and-other-fortinet-logs); **Login records** or **One line per row** for [Linux login records](#linux-login-records-wtmp-btmp-utmp); **Body file**, **Delimited** or **One line per row** for a [body file](#body-files-tsk-and-mactime); **Secure log**, **Delimited** or **One line per row** for a [secure log or auth.log](#linux-secure-logs-and-authlog); a plugin's format or **One line per row** for an uploaded file a plugin claims, with **Secure log** between them when it is named like one. Delimited and other text can also be read as a **Secure log**. A [gzipped single file](#gzipped-single-files) adds **Archive**, for a tarball whose name doesn't say so. |
+| Settings | The reader's own: **Delimiter** (with **Custom** for one you type) and **Header**, JSON's **Nested objects**, an IIS log's **Format**, a secure log's **Year**, a plugin format's options. A file read one line per row has **Split each line on a delimiter…**. Plaso files, login records, body files, key=value logs and archives have none. |
 | **Preview** | The first 50 rows as they will import, a type picker in each column's heading where the type can be set, and a line under it saying what was detected. A SQLite file or workbook lists its **Tables** or **Sheets** here instead, to tick. |
 
 A setting is kept as you change it, and choosing another file keeps it, so
@@ -263,6 +315,37 @@ preview reads. JSON, SQLite and Excel previews need the whole file, so over
 tables or a workbook's sheets are read once: choosing the file again shows
 the same list without sending it again. A file added from this machine
 previews in place at any size.
+
+### Choosing a table folder
+
+Imported tables go at the top of the sidebar's **All tables** list unless you
+choose a [folder](Working-with-tables.md#folders) for them. **Table folder**
+is under the queue in the Import window and under **Folder** in **Import a
+folder**:
+
+- **No folder (top level)**, the default, files nothing.
+- A folder from the sidebar, listed by its path (`WS01 / EventLogs`), files
+  every table the import makes in it: each file's table, every table picked
+  from a SQLite file and every sheet picked from a workbook.
+- **New folder…** asks for a name, makes the folder at the top level of the
+  sidebar and chooses it. The folder is made when you click **Create**, not
+  when the import starts, so it stays if you then close the window without
+  importing; delete it from the sidebar if you don't want it. In **Import a
+  folder** the name starts as the scanned folder's name.
+
+The choice is for one import. The Import window goes back to **No folder
+(top level)** once **Import N files** starts, and **Import a whole folder…**
+and an archive's expansion carry the choice into **Import a folder**. Tables
+filed this way still open as tabs, as other imports do, and a folder you had
+collapsed opens so you can see them.
+
+If the folder is deleted before you click import (from the sidebar or
+another window), nothing is imported: a message says *That table folder has
+been deleted. Choose another, or none.*, the queue stays as it was and the
+choice goes back to **No folder (top level)**. If it is deleted while the
+import runs, the tables go at the top level instead and the log says so. If
+the import is cancelled or fails part way through a SQLite file or workbook,
+the tables it finished are still filed in the folder.
 
 A file headed for the raw-text reader that looks binary (a NUL in its first
 8 KB; a UTF-16 byte-order mark is exempt) is dropped from the queue with
@@ -286,6 +369,17 @@ delimited text, whatever its extension — use the Import window for JSON,
 SQLite, Excel, Plaso and the rest. Other options are in
 [Installation](Installation.md).
 
+`--folder` puts the `--open` tables in a
+[table folder](#choosing-a-table-folder), by name:
+
+```bash
+python server.py --case acme.db-winnow --open Security.csv System.csv --folder WS01/EventLogs
+```
+
+A folder the case already has is used (the name's case doesn't matter);
+otherwise it is made. A `/` nests, so `WS01/EventLogs` is an `EventLogs`
+folder inside `WS01`.
+
 ## Supported formats
 
 | File | Extensions | You get |
@@ -298,7 +392,10 @@ SQLite, Excel, Plaso and the rest. Other options are in
 | [IIS web server logs](#iis-web-server-logs) | named `u_ex…`, `ex…`, `nc…`, `in….log` | One table, columns from the log's own `#Fields:` lines. |
 | [FortiGate and other key=value logs](#fortigate-and-other-fortinet-logs) | `.log`, `.txt`, no extension…, recognised by the first line | One table, a column per key. |
 | [Linux login records](#linux-login-records-wtmp-btmp-utmp) | named `wtmp`, `btmp`, `utmp`, `wtmp.1`, `btmp-20240501`…, or recognized by their records | One table, a row per login record. |
-| [Archives](#archives) | `.zip` `.tar` `.tgz` `.gz` `.tbz2` `.txz` `.bz2` `.xz` | A folder, then folder import. |
+| [Body files (TSK and mactime)](#body-files-tsk-and-mactime) | named `bodyfile`, `bodyfile.txt`, `*.body`, or recognized by the first line | One table, a row per file, its four times in UTC. |
+| [Linux secure logs and auth.log](#linux-secure-logs-and-authlog) | named `secure`, `auth.log`, `secure-20240505`, `auth.log.1`… | One table, a row per line, with the event, user, source IP and command read out. |
+| [Gzipped single files](#gzipped-single-files) | `.gz` over any of the above: `events.json.gz`, `auth.log.1.gz` | Whatever the file inside it gives. |
+| [Archives](#archives) | `.zip` `.tar` `.tgz`/`.tar.gz` `.tbz2` `.txz` `.bz2` `.xz` | A folder, then folder import. |
 | [Any other text](#plain-text-and-log-files) | `.log`, `.1`, no extension… | One row per line. |
 | [Plugin formats](#plugin-formats) | raw `$MFT` and `$J`, ESXi and UAC logs | Whatever the plugin parses. |
 
@@ -307,10 +404,22 @@ binary. Run EVTX through EvtxECmd first; save an `.xls` as `.xlsx` in Excel.
 
 Every column is stored as text. Winnow guesses a type for each from its
 first 500 rows — text, number or datetime: number columns sort numerically,
-and datetime columns are the ones the Timeframe filter, Histogram and
-Timeline use. The type is fixed at import (the delimited-text preview can
-change it); to get a real datetime out of an epoch or other encoded value,
-add a [derived column](Derived-columns.md).
+datetime columns sort chronologically and are the ones the Timeframe
+filter, Histogram and Timeline use. A column is recognized as datetime when
+its values look like `2024-01-05 13:22:01`, `1/5/2024 1:22:01 PM`,
+`05-01-2024 13:22:01` or `Jan 5 2024 13:22:01`. Slashes are read month first
+and dashes day first, so `05-01-2024` is the 5th of January. A column of
+month-first dates written with dashes (`12-25-2024`) is left as text rather
+than misread, unless nearly every day in it is 12 or lower. A column of numbers stays a number column when some
+of its cells say `-`, `N/A` or `null` instead, and one that is empty for
+all of the first 500 rows (a byte count only later lines of a firewall or
+web log carry) is typed from rows further into the file
+([Numbers, dates and text](Filtering-and-searching.md#numbers-dates-and-text)
+has the details). The type is fixed at import (the delimited-text, IIS and
+key=value previews can change it: set a column's type in its heading, and
+the columns you leave alone keep the import's own guess); to get a real
+datetime out of an epoch or other encoded value, add a
+[derived column](Derived-columns.md).
 
 ### CSV, TSV and other delimited text
 
@@ -325,12 +434,37 @@ tab first, if it is on every sampled line, then comma, semicolon or pipe.
 The line under the file's preview says what was found
 (*Comma-delimited (detected) · 12 columns · first 50 rows*), and
 **Delimiter** overrides it (**Auto-detect**, **Comma**, **Tab**,
-**Semicolon**, **Pipe**). **Read as** → **One line per row** reads the file as
+**Semicolon**, **Pipe**, **Space**, **Custom**). **Read as** → **One line per row** reads the file as
 [raw text](#plain-text-and-log-files) instead. KAPE writes some delimited
 output as `.txt`, so `.txt` comes here by default; a `.txt` log wants
 **One line per row**, unless it is a
-[key=value log](#fortigate-and-other-fortinet-logs), which is recognised by
-its first line.
+[key=value log](#fortigate-and-other-fortinet-logs) or a
+[body file](#body-files-tsk-and-mactime), which are recognized by their first
+line.
+
+**Custom delimiter.** **Custom** splits on whatever you type in the box beside
+it: a caret, two colons, a pipe with a space on each side, a dash with a space
+on each side. Below, `␣` stands for a space, as it does in the Import window:
+the line under the preview shows spaces as `␣` and tabs as `⇥`, because
+`␣|␣` and `|` look alike in a box. The box starts with what the file is split
+on now, so a detected pipe becomes `␣|␣` by typing a space on each side, and
+it keeps what you typed if you try a preset and come back.
+
+- **One character** splits the way the presets do: a field in double quotes is
+  one field, delimiters and all. That is what makes **Space** work on a web
+  access log, where `"GET /index.html HTTP/1.1"` stays in one column.
+- **More than one character** splits each line exactly where the text appears
+  (*Split on ␣|␣ as written, quotes not special*). A double quote is an
+  ordinary character, so a stray one in a log line can't run into the lines
+  after it. A line with more fields than the first keeps the rest in its last
+  column, delimiters included, rather than losing them: split on `␣|␣` under a
+  three-field first line, `08:14:11␣|␣WARN␣|␣failed␣|␣attempt 2` has
+  `failed␣|␣attempt 2` as its last field. A line with fewer fields is padded
+  with empty cells, as in any delimited file.
+
+A delimiter can't be empty, hold a line break or a NUL character, or be a
+double quote on its own (that marks quoted fields); the preview says so in
+red, and the file can't import with it.
 
 **Header.** **First row is headers** is on by default, and the first
 non-blank line is the header. Off, columns are named `col_1`, `col_2`… and
@@ -378,6 +512,12 @@ that isn't an object lands in a column called `value`. The import reads the
 file twice, once to find every column, so it is slower than a CSV of the
 same size.
 
+Plenty of tools write JSON Lines under a `.json` name (Velociraptor, cloud
+audit-log exports, `jq -c`), so a `.json` is read by what it holds, not its
+name: when its first lines are each a whole JSON value, it imports as JSON
+Lines, one row per line, and streams like a `.jsonl`. A document laid out
+one record per line inside `[ ]` is still one document.
+
 **Nested objects**, in the file's pane, chooses how nested objects become
 columns:
 
@@ -398,8 +538,9 @@ field out of a JSON cell later, use [derived columns](Derived-columns.md).
   `process.name_1`, and the preview and toast count the records affected.
 - Past 1,000 columns, the first 999 keys stay columns and the rest go, per
   record, into one `Other fields (JSON)` column.
-- A broken line in a `.jsonl` is skipped and counted (*N unreadable records
-  skipped*); a truncated `.json` document fails the import.
+- A broken line in JSON Lines, whatever the file is named, is skipped and
+  counted (*N unreadable records skipped*); a truncated `.json` document
+  fails the import.
 - The preview reads the whole file, so an uploaded `.json` is uploaded in
   full just to preview it, and past 32 MB the pane asks first. Add big ones
   with **Add from this machine…**.
@@ -415,9 +556,11 @@ job.
 Chromium browsers store times as microseconds since 1601. A column whose
 name contains `time`, `utc` or `date` and whose values look like that gets a
 button under its table, after *Convert to dates:*, already pressed. Pressed
-columns import as ISO 8601 UTC (`2024-05-01T13:07:00.123Z`), and a value
-that doesn't convert keeps its number; unpress a button to keep the raw
-number throughout.
+columns import as ISO 8601 UTC to the microsecond, as Chromium records them
+(`2024-05-01T13:07:00.123456Z`), and a value that doesn't convert keeps its
+number; unpress a button to keep the raw number throughout. Under the
+default display format the column shows its fraction of a second too, as a
+[converted timestamp](Derived-columns.md#timestamps) does.
 
 The database is opened read-only (see [Case files](#case-files) for WAL
 databases). BLOBs import as `<N bytes>`. Text that isn't valid UTF-8 gets
@@ -580,8 +723,8 @@ Linux keeps its login history in three binary files that share one format:
 Winnow recognizes them by name: `wtmp`, `btmp` and `utmp`, the rotated copies
 logrotate leaves (`wtmp.1`, `btmp-20240501`, `wtmp.1.old`), and a second copy
 an archive expansion renamed (`wtmp (2)`). A gzipped rotation such as
-`btmp.1.gz` is an [archive](#archives): it expands, and the file inside is
-recognized. A copy saved under another name (`evidence.bin`) is recognized by
+`btmp.1.gz` is read as the file inside it (see
+[Gzipped single files](#gzipped-single-files)). A copy saved under another name (`evidence.bin`) is recognized by
 its records rather than skipped as binary. The queue says *Login records ·
 wtmp* under its name. Newer distributions' `wtmp.db` (wtmpdb) is a SQLite
 database, and imports as [one](#sqlite-databases).
@@ -629,9 +772,197 @@ SELECT "IP address", "User", COUNT(*) AS tries,
 FROM src_3 GROUP BY 1, 2 ORDER BY tries DESC;
 ```
 
+### Body files (TSK and mactime)
+
+A body file lists a file system one entry to a line, with each file's
+times. The Sleuth Kit's `fls -m` and `ils -m` write one, `mactime` reads one
+to make a timeline, UAC collects one as
+`bodyfile/bodyfile.txt`, MFTECmd writes one with `--body`, and Volatility's
+timeliner and mftparser write one with `--output=body`. Every line has the
+same eleven fields, separated by `|`:
+
+```
+MD5|name|inode|mode_as_string|UID|GID|size|atime|mtime|ctime|crtime
+0|/etc/passwd|1835063|r/rrw-r--r--|0|0|2913|1714557598|1714473600|1714473700|1714000000
+```
+
+Winnow recognizes one by name: `bodyfile`, `bodyfile.txt` (UAC's name),
+anything ending in `.body`, and a second copy an archive expansion renamed
+(`bodyfile (2).txt`). Under any other name it is recognized by its **first
+line**, as a [key=value log](#fortigate-and-other-fortinet-logs) is: a
+`.txt`, a `.log` or an extensionless file whose first line is a body file
+line is read as one. A file whose first line is a header line
+(`MD5|name|inode|...|crtime`) is recognized by the line under it. A `.csv`
+is always delimited. The queue says *Body file · a row per file* under its
+name. You no longer need the **esxi_logs** plugin,
+or `mactime`, to read the body file in a UAC collection.
+
+**Every line is a row**, under the body file's own headers: TSK's names for
+the eleven fields, in the order the file has them.
+
+| Column | Holds |
+| --- | --- |
+| `MD5` | The file's MD5 when the tool computed one, else `0`. |
+| `name` | The path, as the tool wrote it: `-> target` on a symlink, `(deleted)` on a deleted entry, `($FILE_NAME)` on an NTFS file name attribute. |
+| `inode` | The inode, or NTFS's `entry-type-id` (`102345-48-2`). |
+| `mode_as_string` | The permissions as written: `r/rrw-r--r--` from fls, `-rw-r--r--` from UAC. |
+| `UID`, `GID` | The owner and group IDs. |
+| `size` | In bytes. |
+| `atime` | When it was last read, if the file system kept it (`noatime` and `relatime` mounts mostly don't). |
+| `mtime` | When the file's content last changed. |
+| `ctime` | When its inode changed (permissions, owner, a rename) on Linux; when its MFT entry changed on NTFS. |
+| `crtime` | When it was created, where the file system records it (ext4, XFS, NTFS, APFS). |
+
+Some tools write a header line above the first file. Its names are the
+table's headers, so a tool that writes `md5|file|st_ino|...` keeps those
+names, and the header line is not a row. A copy of it further down, where
+body files were joined with `cat`, is skipped too.
+
+The four times are converted from seconds since 1970, which is UTC by
+definition, to the same `2024-05-01 09:59:58` form every other datetime
+column uses. A fraction of a second (UAC's `find` writes ten digits) is kept
+to the microsecond. A time of `0` means the file system didn't record it
+(ext3 has no creation time) and is left empty, as `mactime` leaves it off
+its timeline. A number too large or too small to be a date is kept as
+written. `atime` is the first of them, so the table opens sorted by it, and
+it is the one the Timeframe filter, the Histogram and the Timeline start
+from. To work from `mtime` instead, click its header to sort by it, and
+choose it as the Timeframe filter's **Column**, in the Histogram's list, or
+as the Timeline's **Timestamp column**.
+
+A file name can contain `|` on Linux, so the name is everything between
+the first field and the last nine, and a pipe in a name doesn't shift the
+columns after it. A line that isn't a body file line, such as an error fls
+wrote into its output, is kept whole in an `Unparsed line` column, which
+appears only when a file has such a line. The import toast counts them. The
+older TSK 2.x layout (sixteen fields, no creation time) is not read: its
+lines go to `Unparsed line` too, rather than landing one or two columns off.
+
+The pane previews the first 50 rows, and there is nothing to set.
+**Read as** → **Delimited** or **One line per row** reads the file as any
+other text file, and **Read as** → **Body file** reads any delimited or text
+file this way, for a body file whose first line didn't say so. On the
+[Timeline](Timeline-search-and-watchlist.md), a tagged entry reads as its
+name, then size, mode, UID and inode.
+
+Files modified in the hour around an incident, from a body file table, in
+the [SQL pane](SQL-pane.md):
+
+```sql
+SELECT mtime, name, size, UID
+FROM src_4
+WHERE mtime BETWEEN '2024-05-01 09:30:00' AND '2024-05-01 10:30:00'
+ORDER BY 1;
+```
+
+### Linux secure logs and auth.log
+
+Linux writes its authentication events to `/var/log/secure` on Red Hat,
+CentOS, Rocky, Alma, Fedora and Amazon Linux, and to `/var/log/auth.log` on
+Debian and Ubuntu. Both are syslog text, one line per event, from sshd,
+sudo, su, PAM, systemd-logind, useradd and the rest:
+
+```
+Nov 19 10:43:56 web01 sshd[2211]: Accepted publickey for alice from 203.0.113.7 port 50122 ssh2
+Nov 19 10:44:02 web01 sudo:    alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/bin/bash
+```
+
+Winnow recognizes them by name: `secure` and `auth.log`, the rotated copies
+logrotate leaves (`secure-20240505`, `secure.1`, `auth.log.1`), and a second
+copy an archive expansion renamed (`secure (2)`, `auth (2).log`). A gzipped
+rotation such as `auth.log.2.gz` is read as the file inside it (see
+[Gzipped single files](#gzipped-single-files)). The queue says *Secure log · a row per line*
+under its name. Any other text file, such as `messages` or a secure log
+saved under another name, can be read as one with **Read as** →
+**Secure log**.
+
+**Every line is a row**, under the same columns whichever distribution
+wrote it, so the secure logs of a whole estate can be
+[merged](Working-with-tables.md#merging-tables) into one table:
+
+| Column | Holds |
+| --- | --- |
+| `Timestamp` | When the line was logged, as a datetime (see below). |
+| `Host` | The host name in the line. |
+| `Process` | The program that logged it: `sshd`, `sudo`, `su`, `systemd-logind`, `useradd`… |
+| `PID` | Its process ID, where the line has one. |
+| `Event` | What happened, read out of the message (the table below). Empty for a message Winnow doesn't recognize. |
+| `User` | The account the event is about: the one that logged in or failed to, ran sudo or su, or had a session opened. |
+| `Source IP`, `Source port` | Where an SSH connection came from, as logged. With sshd's `UseDNS` on, that can be a host name. |
+| `Auth method` | `password`, `publickey`, `keyboard-interactive/pam`… |
+| `Target user` | The account the event acted on: the one sudo ran a command as, su switched to, or useradd made. |
+| `TTY` | The terminal: `pts/0`, `ssh`, `tty1`. |
+| `Command` | The command sudo ran, in full. |
+| `Message` | Everything after the program's name, exactly as logged. Nothing is ever taken out of it. |
+| `Timestamp (as logged)` | The line's stamp exactly as written. |
+
+| Event | From |
+| --- | --- |
+| `SSH login`, `SSH login failed`, `SSH invalid user`, `SSH user not allowed`, `SSH too many failures` | sshd's `Accepted …`, `Failed …`, `Invalid user …`, `User … not allowed …`, `Too many authentication failures` and `maximum authentication attempts exceeded` lines. |
+| `SSH connection`, `SSH connection closed`, `SSH disconnected`, `SSH no identification`, `SSH negotiation failed`, `SSH bad banner` | sshd's connection lines, including the scanners that never get as far as a login. |
+| `SSH server started`, `SSH server stopped` | sshd starting and stopping. |
+| `sudo command`, `sudo wrong password`, `sudo refused` | sudo. |
+| `su`, `su failed` | su. |
+| `Session opened`, `Session closed`, `Authentication failure`, `Unknown user`, `Password changed`, `Account locked` | PAM, for any program. |
+| `New session`, `Session removed` | systemd-logind. |
+| `Console login`, `Console login failed` | `login` on a local terminal. |
+| `User created`, `User deleted`, `User changed`, `Group created`, `Group deleted`, `Group member added`, `Group member removed` | useradd, userdel, usermod, groupadd, groupdel, gpasswd and their kin. |
+
+sshd's `message repeated 3 times: [ Failed password for root … ]` is read
+as the line inside the brackets. These logs record text an attacker
+chose (an SSH user name is whatever the other side sent), so each message
+is read from sshd's own words at its end, and a user name made to look like
+`from 10.0.0.1 port 22` can't move the address into `Source IP`.
+
+**The year.** The traditional stamp, `Nov 19 10:43:56`, has no year and no
+time zone: it is the host's local time, and Winnow keeps it as such. The
+newer RFC 3339 stamp some Ubuntu and Debian releases write
+(`2024-04-25T10:12:01.123456+00:00`) has both, and is converted to UTC. For
+a traditional stamp, Winnow works the year out from the file's modified
+date: the last line was written shortly before the file was last saved, so
+it belongs to that year, or the year before when its date hasn't come round
+yet in that year. Each place the dates go from December back to January,
+the year goes up by one, so a log that runs over New Year has the right
+year on both sides of it. The pane shows the result beside **Year**: *of
+the first line · blank: 2025, from the file’s modified date (2026-01-05)*.
+Type the year of the first line there to set it instead, for a file whose
+modified date was lost when it was copied. A file added from this machine
+keeps its own date; an uploaded file sends the date the browser sees, and
+files inside an archive keep the dates the archive stored. A gzipped log
+is dated by the date gzip stored for the log it compressed, which is what
+logrotate leaves behind, or else by the `.gz`'s own. The year the
+first line got is kept with the table, so reopening a saved session dates
+every line the same way. The import toast says when the year came from the
+file's date. A date that never happened, such as Feb 29 in a year without
+one, leaves `Timestamp` empty; `Timestamp (as logged)` still has it.
+
+A line with no syslog stamp at all is kept whole in `Message`, with the
+other columns empty, and the import toast counts them. A file with no
+syslog line in it is refused.
+
+**With the esxi_logs plugin on**, a file named `secure` or `auth.log` goes
+to the plugin, which reads it into the shared ESXi and Linux host layout
+the **ESXi / UAC triage** board counts from. **Read as** → **Secure log**
+reads it with Winnow's own reader instead.
+
+On the [Timeline](Timeline-search-and-watchlist.md), a tagged line reads as
+its event, then user, source IP, target user, command, process and host:
+*SSH login failed  oracle · from 198.51.100.4 · via sshd · web01*.
+
+Failed SSH logins by source, from a secure log table, in the
+[SQL pane](SQL-pane.md):
+
+```sql
+SELECT "Source IP", COUNT(*) AS tries, COUNT(DISTINCT "User") AS users,
+       MIN("Timestamp") AS first, MAX("Timestamp") AS last
+FROM src_5
+WHERE "Event" IN ('SSH login failed', 'SSH invalid user')
+GROUP BY 1 ORDER BY tries DESC;
+```
+
 ### Plain text and log files
 
-A file no other reader claims — `hostd.log`, `auth.log.1`, an extensionless
+A file no other reader claims — `hostd.log`, `messages.1`, an extensionless
 dump — imports as raw text: one row per line, the whole line in a single
 `Message` column, no header, nothing split. The row number is the line
 number: blank lines are kept as empty rows, and only a newline ends a line,
@@ -639,12 +970,69 @@ so a carriage return inside a logged value can't fake an extra row. Binary
 files are refused. **Read as** → **One line per row**, in the pane of any
 file that has a **Read as**, forces that file into this reader.
 
+**Splitting a log into columns.** When the log's fields are set off by
+something, such as the pipes in `2026-11-02 08:14:03 | INFO | auth | session opened`,
+choose **Split each line on a delimiter…** in its pane. The file is read as
+[delimited text](#csv-tsv-and-other-delimited-text) with **Custom** chosen,
+the box to type in ready, and **First row is headers** off, since a log
+rarely has one. Type the delimiter (a space, a pipe and a space here) and the
+preview splits as you type; the columns are named `col_1`, `col_2`… unless
+you turn the header on. Any delimiter you can type works, including ones
+longer than one character (see
+[Custom delimiter](#csv-tsv-and-other-delimited-text)).
+In [folder import](#folders-and-kape-output), **Split other text on** does
+the same for every file the **other text files** type brings in.
+
+### Gzipped single files
+
+One file compressed with gzip — `events.json.gz`, `hosts.tsv.gz`,
+`auth.log.1.gz`, `History.db.gz` — imports as the file inside it, read by
+the reader that file would have had uncompressed. There is nothing to
+expand and nothing to unzip first: queue it like any other file.
+
+**The name inside decides**, so `.json.gz` is JSON, `.tsv.gz` is split on
+tabs, `u_ex240501.log.gz` is an IIS log, `wtmp.gz` is login records,
+`auth.log.1.gz` is a secure log, `History.db.gz` lists its tables to pick,
+and `messages.gz` — nothing inside its name — imports one line per row.
+A file whose first line says what it is (a [key=value
+log](#fortigate-and-other-fortinet-logs), a [body
+file](#body-files-tsk-and-mactime)) is recognized from inside the
+compressed file too.
+
+The queue says *gzip* after how the file will be read (*Delimited ·
+auto-detect · gzip*), the pane's **File** row says it too, and the
+**Preview** is of the file inside. The table records the `.gz` you pointed
+at as where it came from, and its fingerprint is the one the uncompressed
+file has — so a [session](Sessions-and-export.md) recorded by someone who
+had `events.json` matches your import of `events.json.gz`.
+
+Winnow decompresses the file into a temporary folder when it imports,
+reads that copy and deletes it; nothing is written beside the evidence,
+and the `.gz` itself is never touched. The copy is the full uncompressed
+size, so there has to be room for it on the drive the temporary folder is
+on. While it is being made, the jobs panel says *decompressing* with the
+progress through the compressed file, and **✕** cancels it then as during
+any other import.
+
+- **A tarball is not one file**: `.tar.gz` and `.tgz` hold many, and they
+  go through [Archives](#archives) below. A tarball named `collection.gz`,
+  without the `.tar`, is recognized by what is in it: added from this
+  machine it queues as an archive by itself, and an uploaded one can be
+  switched with **Read as → Archive**.
+- A damaged or cut-short `.gz` imports nothing and says so, rather than
+  leaving a table that looks complete; the message names the file.
+  Decompress it yourself (`gzip -d`, 7-Zip) and import what comes out.
+- A file that decompresses to more than 32 GB is refused as a
+  decompression bomb.
+- `.bz2`, `.xz` and `.zst` single files are not supported — only gzip.
+  A single-file `.bz2` or `.xz` is not an archive either.
+
 ### Archives
 
 `.zip`, `.tar`, `.tgz`/`.tar.gz`, `.tbz2`/`.tar.bz2` and `.txz`/`.tar.xz`
-archives and single gzipped files (`hostd.0.gz`) expand, then import. A
-`.bz2` or `.xz` that is a single compressed file, not a tarball, is not
-supported.
+archives expand, then import. A `.bz2` or `.xz` that is a single
+compressed file, not a tarball, is not supported; a single gzipped file is
+read directly (see [Gzipped single files](#gzipped-single-files)).
 
 **Import N files** expands the archive into a new folder named after it
 (`bundle.tgz` → `bundle-extracted`) — beside the archive when added from
@@ -689,7 +1077,7 @@ right. It stays the same size whatever you pick or the scan finds.
 2. Pick a profile on the left, or stay on **Custom (not saved)** to set
    things up yourself. A profile fills in everything below it.
 3. Pick **File types**. `.csv`, `.tsv`, `.tab`, `.txt`, `.psv`, `.json`, `.jsonl`,
-   `.ndjson`, `.plaso`, **IIS logs**, **wtmp/btmp/utmp** and any extension an enabled plugin claims
+   `.ndjson`, `.plaso`, **IIS logs**, **wtmp/btmp/utmp**, **body files**, **secure logs** and any extension an enabled plugin claims
    are on; **other text files** (off) adds every other non-binary file as raw
    text. **IIS logs** picks up [IIS web server logs](#iis-web-server-logs) by
    name, and a file named like one is read as one however it got in. A
@@ -698,8 +1086,20 @@ right. It stays the same size whatever you pick or the scan finds.
    plugin that claims `.log`, is on. **wtmp/btmp/utmp** (on) picks up
    [Linux login records](#linux-login-records-wtmp-btmp-utmp) by name; with
    **other text files** on, a binary file holding login records under another
-   name is read as one instead of excluded as `binary`.
+   name is read as one instead of excluded as `binary`. **body files** (on)
+   picks up [body files](#body-files-tsk-and-mactime) by name (`bodyfile`,
+   `bodyfile.txt`, `*.body`), and a `.txt`, or another file the file types
+   let in, whose first line is a body file line is read as one.
+   **secure logs** (on) picks up
+   [Linux secure logs and auth.log](#linux-secure-logs-and-authlog) by
+   name (`secure`, `auth.log` and their rotations), unless an enabled plugin
+   claims them, as **esxi_logs** does.
    **Include subfolders** (on) walks the tree.
+   **Split other text on** is how the **other text files** type's files are
+   read: blank, one line per row; with a delimiter typed, split on it as the
+   Import window's [Custom delimiter](#csv-tsv-and-other-delimited-text)
+   does, with **First row is headers** off unless you tick it. It is off
+   while **other text files** is, and it doesn't change which files match.
 4. Narrow with **Patterns**: **Include** and **Exclude**, one glob per line,
    case-insensitive. A pattern containing `/` matches the path from the
    chosen folder (`RegistryHives/*`); one without matches the file name
@@ -707,9 +1107,9 @@ right. It stays the same size whatever you pick or the scan finds.
    narrow what the file types let through.
 5. Check the **Preview**, which updates as you type. **Will import** lists
    the matches with a box per file; **Excluded** lists the rest with each
-   reason (`extension`, `IIS logs not selected`, `wtmp/btmp/utmp not selected`, `no include pattern matched`,
+   reason (`extension`, `IIS logs not selected`, `wtmp/btmp/utmp not selected`, `body files not selected`, `secure logs not selected`, `no include pattern matched`,
    `excluded by pattern: …`, `binary`, `unreadable`, `not a regular file`).
-   A profile saved before **IIS logs** or **wtmp/btmp/utmp** existed leaves
+   A profile saved before **IIS logs**, **wtmp/btmp/utmp**, **body files** or **secure logs** existed leaves
    those files out until you tick the chip and **Update profile**.
    The line under the list counts them.
 6. **Import checked (N)**.
@@ -717,15 +1117,22 @@ right. It stays the same size whatever you pick or the scan finds.
 Each table is named after its file. Files in subfolders are filed in table
 folders mirroring the tree and arrive closed — open them from the sidebar —
 so a hundred files don't become a hundred tabs; files at the top level open
-as tabs. A file already imported from that path shows *already in case*
+as tabs. Choose a **Table folder** (see
+[Choosing a table folder](#choosing-a-table-folder)) and the files at the
+top level go in it, with the mirrored folders inside it: `DC01` for a KAPE
+output with `EventLogs` and `FileSystem` subfolders gives `DC01`,
+`DC01 / EventLogs` and `DC01 / FileSystem`. A file already imported from that path shows *already in case*
 and starts unticked. Plugin-claimed files use the plugin's default options.
 SQLite files and workbooks are never picked up and archives in the folder are
-not expanded; import those on their own. The scan stops at 5,000 files and
+not expanded; import those on their own. A [gzipped single
+file](#gzipped-single-files) is matched by the type inside it, so
+`events.csv.gz` comes in with the **.csv** type ticked and
+`auth.log.1.gz` with **secure logs**. The scan stops at 5,000 files and
 says so.
 
-**Profiles.** **Save as profile…** stores the file types, patterns and
-subfolder choice under a name, for every case on this machine, and lists it
-under **Profiles**. With a profile chosen, **Update profile** saves your
+**Profiles.** **Save as profile…** stores the file types, patterns,
+subfolder choice and how other text files are split under a name, for every
+case on this machine, and lists it under **Profiles**. With a profile chosen, **Update profile** saves your
 changes to it and **Delete profile** removes it; what it held stays on
 screen under **Custom (not saved)**.
 
@@ -744,16 +1151,24 @@ back. Pins stay in this browser, like the ones in the
 
 ### Plugin formats
 
-Two bundled plugins add formats; both ship switched off (**Settings →
+Three bundled plugins add formats; all three ship switched off (**Settings →
 Plugins**). **mft_usn** reads a raw NTFS `$MFT` and `$UsnJrnl:$J`, recognised
 by name (`$MFT`, `$J`, `*$UsnJrnl*`…), without EZTools. **esxi_logs** reads
-ESXi support-bundle and UAC Linux host logs. A claimed file shows the
+ESXi support-bundle and UAC Linux host logs. **systemd_journal** reads Linux
+journal files (`.journal`, `.journal~`) and `journalctl -o export` or
+`-o json` output, without `journalctl`; see
+[Plugins](Plugins.md#systemd_journal) for journalctl output saved as `.json`
+or `.txt`, which Winnow's own imports claim. A claimed file shows the
 format's name in the queue, and its options, if it has any, in the file's
 pane. Built-in extensions always win, so no plugin can take over `.csv` or
 `.json`, and neither do built-in names: **esxi_logs** claims `.log`, but an
 [IIS log](#iis-web-server-logs) is still read as one, and so are a
-[FortiGate log](#fortigate-and-other-fortinet-logs) and a
-[wtmp or btmp](#linux-login-records-wtmp-btmp-utmp). Plugin
+[FortiGate log](#fortigate-and-other-fortinet-logs), a
+[wtmp or btmp](#linux-login-records-wtmp-btmp-utmp) and a
+[body file](#body-files-tsk-and-mactime). A
+[secure log or auth.log](#linux-secure-logs-and-authlog) is the exception:
+**esxi_logs** reads those into its own layout, and **Read as** →
+**Secure log** reads one with Winnow's reader instead. Plugin
 imports don't run as background jobs: they show an *Importing …* notice, not
 a progress row, and can't be cancelled. See [Plugins](Plugins.md).
 
@@ -778,7 +1193,8 @@ case don't matter):
 | RECmd (batch) | Registry (RECmd batch) |
 | SrumECmd | SRUM — app resource use, network usage |
 | esxi_logs plugin | ESXi / Linux host logs |
-| Winnow's own readers | IIS web logs (W3C, NCSA, IIS native), Linux login records (wtmp/btmp/utmp) |
+| systemd_journal plugin | systemd journal |
+| Winnow's own readers | IIS web logs (W3C, NCSA, IIS native), Linux login records (wtmp/btmp/utmp), Body files (TSK / mactime), Linux secure / auth.log |
 
 Recognition gets you:
 
@@ -805,9 +1221,11 @@ right — the same panel that shows search-index builds.
 | Row | Shows | ✕ |
 | --- | --- | --- |
 | uploading | A browser upload's transfer, in MB. | Cancels the upload. |
+| upload failed | An upload the server could not take, and why. It stays until you dismiss it. | Dismisses the row. |
 | importing | Progress and rows so far; a multi-table job reads `name — 2/5: table`. | Cancels the import. |
 | *N* queued | Imports waiting. Two run at once. | Cancels all of them. |
 | done, error, cancelled | The result. Finished rows clear after a few seconds; errors stay. | Dismisses the row. |
+| out of space | An upload or import the disk filling up stopped. See [The disk is full](#the-disk-is-full). It stays until you dismiss it. | Dismisses the row. |
 | indexing | A search index being built. | — |
 
 **Clear all** dismisses every finished row and leaves running work alone.
@@ -818,8 +1236,36 @@ SQLite, Excel and Plaso.
 **Cancelling drops the table entirely**, so a half-imported table never sits
 in the list looking complete; a SQLite or Excel job keeps the tables it had
 finished. An import that fails with an error keeps what it read before the
-problem. Opening another case or shutting Winnow down cancels running
-imports.
+problem, and its table appears in the list with the rows it got, except when
+the disk is full (below). Opening
+another case or shutting Winnow down cancels running imports.
+
+### The disk is full
+
+An import needs room in two places: the drive the case file is on, which
+grows by about as much as the file you import (more with its search index),
+and the temp folder. **Upload from browser…** needs about twice the file's
+size in the temp folder while the file arrives, for the moment it is copied;
+**Add from this machine…** reads the file in place and needs none.
+
+When either fills up, the import stops and keeps nothing: the rows it had
+read are taken out again, so no partial table is left in the list looking
+complete. A toast says *out of disk space*, and the import's row in the jobs
+panel says **out of space**, with one line under it naming the drive with
+the least room:
+
+> Out of disk space on D: (0 B free). Nothing was imported.
+
+An upload that could not be received at all says *The 2.1 GB file was not
+received*, with the temp folder's drive. A SQLite or Excel import keeps the
+tables it had finished (*Only the first 2 tables were imported*). The row
+stays until you dismiss it and the red badge on **Case ▾** lights. **Case ▾
+→ Log…** has the rest: every drive the import writes to, the folders on
+each and how much is free, and what to do. Once there is room, import the
+file again. In the rare case that the disk is too full even to take the
+rows out, the line says they *were left in a partial table that could not
+be removed*: delete it (**Remove…** in the table's menu) once there is
+room. See [Troubleshooting](Troubleshooting.md#an-import-fails-out-of-disk-space).
 
 A finished import's toast says *name: N rows imported*, plus any of:
 
@@ -830,6 +1276,9 @@ A finished import's toast says *name: N rows imported*, plus any of:
 | *N unreadable records skipped* | Broken JSON Lines. |
 | *N records with two values for one key — the later kept as &lt;key&gt;_1* | JSON key clashes. |
 | *the last N bytes were not a whole login record and were left out* | A wtmp or btmp whose last record a crash cut short. |
+| *N lines were not a body file line, kept in Unparsed line* | Lines in a body file that aren't one, such as an error fls wrote into its output. |
+| *N lines were not a syslog line, kept whole in Message* | Lines in a secure log or auth.log with no syslog stamp. |
+| *no year in its stamps, so the first line was dated 2025 from the file’s modified date* | A [secure log](#linux-secure-logs-and-authlog) whose year was worked out, not set. |
 | *not UTF-8 — read as Windows-1252* | The whole file was Windows-1252. |
 | *N bytes not valid UTF-8, read as Windows-1252* | Stray bytes in a UTF-8 file. |
 | *N text values were not valid UTF-8 (shown with �)* | SQLite text with bad bytes. |
@@ -839,7 +1288,8 @@ New tables join the tab strip without moving you; turn on
 **Settings → Imports → Open new tables when an import finishes** to jump to
 the first table of each batch. A column that looks like an encoded timestamp
 brings a toast offering **Add datetime column**
-([Derived columns](Derived-columns.md)), and each new table is scanned
+([Derived columns](Derived-columns.md)), except a `Timestamp (as logged)`
+column beside a timestamp the reader already worked out, and each new table is scanned
 against the case's watchlist
 ([Timeline, Search all and the Watchlist](Timeline-search-and-watchlist.md)).
 

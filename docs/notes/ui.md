@@ -89,6 +89,74 @@ see [docs/notes/README.md](README.md) for the whole set.
   unthemed** (the widget editor did before this). Contextual rules
   (`.fb-cond select`, `.wl-add select`, …) still win where they set more.
 
+- **Never a `<datalist>`: a box with values to pick from is `comboBox`**
+  (ui.js). color-scheme reaches a `<select>`'s popup but not a datalist's:
+  Chromium draws that list as its autofill bubble, outside the page, white
+  with the OS font on every skin and in both themes, and no CSS touches
+  it. The case Group box (+ New case, Save as a case, Edit case) had one,
+  and on a dark skin its list of groups was the one white thing on screen.
+  `comboBox(input, options)` wraps the box (`.combo`, with a ▾ inside its
+  right edge) and draws the list as an ordinary `.menu`, so it wears each
+  skin as every menu does. The box stays free text. The list lives inside
+  the wrapper, `position: fixed`, so it goes with the dialog however the
+  dialog goes, and Escape on an open list is `preventDefault`ed, which the
+  document's Escape handler reads as already handled, so the dialog under
+  it stays. `autocomplete = 'off'` is set too, since the browser's form
+  history is the same white bubble. tests/ui/test_case_group_list.py
+  compares the open list's painted colors with the skin's tokens on every
+  skin in both themes.
+
+- **A drop-down list of more than five options is searchable, app-wide,
+  without its caller knowing** (static/js/selectsearch.js). Asked for
+  because the Add derived column dialog's Parse column, Format and
+  lookup-column lists run to dozens of entries, and the browser's own list
+  can only jump to the first option STARTING with a typed letter. One
+  window-level, capture-phase listener per event takes over the gesture
+  that opens the native list (a mousedown on the select; Alt+↓, F4,
+  Space or a printable key on a focused one) and draws a `.menu` with a
+  search box instead. The `<select>` stays exactly what it was, so the
+  ~45 call sites, the plugins, `select_option` in the tests and every
+  contextual style rule are untouched; a pick sets `selectedIndex` and
+  fires `input` and `change`, only when the value changed, as the native
+  list does. Things that matter if you touch it:
+  - **The list is appended to `<body>`, not beside the select.** Beside
+    it, a select inside its `<label>` (most of them: `labeledRow`, the
+    derived params) would have every click on the list's padding
+    forwarded to the select, and a transformed ancestor would make
+    `position: fixed` relative to that ancestor.
+  - **Being outside the select's container is why the listeners are on
+    window in the capture phase.** A select inside an open anchoredPanel
+    or menu (`openMenuEl`) would otherwise have its panel closed by
+    `onMenuOutsideClick` the moment the analyst pressed an option, and an
+    Escape in the search box would reach `onMenuKeydown` and the app's
+    Escape handler, closing the dialog under the list. Window capture
+    runs before both; a press inside the list stops there, and every key
+    while the list is up is the list's. Opening it also leaves an open
+    `openMenuEl` up when the select lives inside it.
+  - **Five is counted over visible options** (`hidden` ones, and those in
+    a hidden optgroup, are not offered). `data-search="off"` keeps the
+    native list and `"on"` forces the search; a list box (`multiple`,
+    `size` > 1) is never touched.
+  - **Opening upward fixes the list's height**: its bottom edge is held to
+    the select, so a list that shrank with each keystroke would drag the
+    search box down under the caret.
+  - **Matching** is every whitespace-separated word as a substring of the
+    option's label, its optgroup's label, and its value with underscores
+    as spaces, unless the value is all digits (a table id would match "1"
+    everywhere). The order is the select's own, never re-ranked.
+
+- **A drop-down menu of more than five items has a search box**
+  (`menuFinder`, ui.js), the same rule for `dropdownMenu` (button
+  anchored, plugins' included) — never for `contextMenu`, whose open menu
+  is where the tag hotkeys are pressed. The box is the menu's first
+  child and `fillMenuNode` keeps it across a repaint (removing it would
+  drop the focus and what was typed); `refresh()` re-applies the filter
+  after one. It takes the focus on open, so Escape gives the focus back
+  to the anchor (only for a menu that has one: a menu that never took the
+  focus never moved it). `focusableIn` skips hidden items so ↓ from the
+  box lands on the first one left, and `onMenuKeydown` leaves ←/→ to the
+  box's caret.
+
 - **Bar buttons never wrap their label.** `.toolbar .btn`, `.sql-head .btn`,
   `.detail-head .btn`, `.dash-bar .btn` and `.wl-head .btn` are
   `white-space: nowrap; flex: 0 0 auto`. Under width pressure (tag counts,
@@ -640,7 +708,7 @@ see [docs/notes/README.md](README.md) for the whole set.
   it **holds no state of its own**. Its ticks, pins, ⤒ ⤓ and drops write
   `S.layout`/`S.order` through the calls the table menu and the header
   use (`setColumnHidden`, `togglePin`, `moveColumn`, `setColumnOrder`,
-  `showAllColumns` in columns.js), and it is repainted *from* that state
+  `showAllColumns`, `hideAllColumns` in columns.js), and it is repainted *from* that state
   by `syncColumnDock`, which `renderHead` calls at its end. That is the
   whole sync story: every layout change already ends in `renderHead`, so
   a header drag, an Alt-click pin or a tick in the table menu shows in
@@ -649,6 +717,18 @@ see [docs/notes/README.md](README.md) for the whole set.
   used the header instead. `syncTabChrome` calls it too, because a page
   tab changes what is on screen without touching the layout (the list
   then says why it is empty rather than listing a table nobody can see).
+  So does `loadSources`'s no-table branch, and that call is the one that
+  is easy to lose: closing the last tab, **close all**, removing the
+  table on screen and opening a case with nothing open all end there,
+  with `S.sourceId` nulled and **no `renderHead`**, so for its first
+  release the list went on listing the table that had gone (or the
+  previous case's) until another table opened. Closing a tab with
+  another still open never showed it, because `openSource` for the tab
+  that takes its place does reach `renderHead`. The group strip and the
+  histogram are called from the same branch for the same reason; anything
+  else that follows "the table on screen" belongs there too
+  (`tests/ui/test_column_dock.py`'s three "takes its columns with it"
+  tests).
   Two things keep that repaint from undoing what the analyst is doing in
   the list. It is in place when the table and its set of names are the
   same (`dock.listedKey`): checkboxes and pins are repainted, rows are
@@ -805,10 +885,11 @@ see [docs/notes/README.md](README.md) for the whole set.
   window's DOM rendered into a child window, which would share `S` but
   open every menu, dialog and toast (and run every document-level
   listener a plugin adds) in the wrong window. The server needed nothing:
-  several windows on one case were already safe (per-window presence, the
-  case token on every request — docs/notes/server.md). What it costs is
-  four rules in the browser, each a trap for whoever adds the next page or
-  route:
+  several windows on one case were already safe (the case token on every
+  request — docs/notes/server.md). What it costs is four rules in the
+  browser, each a trap for whoever adds the next page or route, and one
+  limit the browser sets that every window shares (the presence bullet
+  below):
   - **One live copy of a page.** Every page's show function starts with
     `if (pageElsewhere(key)) return;` — in the main window that shows
     `#popoutPlaceholder` for a page that is out, in a pop-out it sends any
@@ -854,6 +935,41 @@ see [docs/notes/README.md](README.md) for the whole set.
     `OWNER_GRACE_MS` for the hello (a reload) and closes otherwise, and
     also watches `window.opener.closed`, for a main window killed without
     a pagehide.
+  - **A pop-out holds no presence stream: its main window passes on what
+    the server says over its own** (connection.js `hearPresence`, popout.js
+    `relayPresence`/`hearsMainPresence`). This is what users waiting 30-60 s
+    for a popped-out page were waiting on. A browser opens at most six
+    HTTP/1.1 connections to one server (uvicorn has no HTTP/2), and every
+    window of the profile shares those six. A presence stream keeps one for
+    as long as its window is open. A pop-out boots through some 75 requests
+    (the document, each module revalidated under `Cache-Control: no-cache`,
+    then about 16 API calls in six waves), and they queue first in, first
+    out behind everything any Winnow window asked for before them, at the
+    same priority (Chromium gives fetches and module scripts both High).
+    With the main window's stream, a pop-out's own and four long requests
+    out (a board's widgets, a long query), nothing the pop-out needed
+    could go anywhere until one of the four ended; with three pop-outs
+    already open, one long query was enough. A pop-out cannot outlive its
+    main window, whose stream already tells the server a browser is
+    attached, so it never needed a stream of its own. The main window
+    relays every event its stream gives (`shutdown`, `restart`, `case`, and
+    the stream opening or staying lost past `GRACE_MS`), a case switch it
+    made itself included: its own `noticeServerCase` ignores that one, and
+    the pop-out has to follow it. Without a BroadcastChannel a pop-out opens
+    its own stream as before, and `ownPopoutCount` (what Shut down leaves
+    out of "other windows") counts only pop-outs that have one. The other
+    half of the fix is the board's (`inTurn`, in the dashboard entries
+    below): a board opened with nothing cached put every widget in that
+    queue at once. Measured on a 5.5M-row EVTX case, click to the SQL
+    pop-out showing its editor, develop → this: idle 0.39 s → 0.32 s; three
+    pages already out and one long query running in the main window
+    20.7 s → 0.41 s (on develop it waited for the query to end, however
+    long that was); a 12-widget board opening in the main window
+    18.5 s → 0.59 s (medians of three, 4-core machine; the script and its
+    numbers are in the project's benchmarks/2026-11-25-popout/).
+    tests/ui/test_popout.py `test_a_pop_out_loads_while_the_main_window_holds_the_connections`
+    holds four SQL runs that never end on their own; on develop the pop-out
+    never boots.
   - The window is opened **before anything is awaited**:
     `window.open('', name, features)` inside the click, then the saves are
     flushed, then `win.location.replace(url)`. A browser allows a window
@@ -1315,21 +1431,35 @@ see [docs/notes/README.md](README.md) for the whole set.
   cell) is an *author* for the filter the header box already understands —
   it writes `=v` or `a|b|c` into `S.filters` and nothing downstream knows
   it exists. Four things about it are decisions, not accidents:
-  - **Which values it lists.** Unfiltered column: the current view, via
-    `group_summary` — so the list reflects every *other* filter in play,
-    which is Excel's behaviour and the one that answers "which processes
-    survive this timeframe". Already filtered on this column: the whole
-    table, via `column_values` — a view narrowed to three values can only
-    offer those three back, and widening is the main reason to reopen the
-    dropdown. Both are swappable from the panel, because a guess about
-    scope that isn't visible is a lie. Building a *second* view with just
-    this column's filter removed would be the truly Excel-exact answer and
-    is not available: `Store._views` evicts any other view for the same
-    source (backlog item 2). Either list is capped at `VALUE_PICKER_LIMIT`
-    (1,000) most-common values, and the panel's Find filters only those
-    client-side (`pickerRows`) — neither route takes a search term — so
-    the capped-list warning sends the analyst to a text filter on the
-    column instead of promising Find reaches the rest.
+  - **Which values it lists.** It opens on This view: the values among
+    the rows every *other* filter leaves, the column's own picks excepted,
+    which is Excel's rule. A column with no value selection gets the
+    current view itself, via `group_summary`. A column with one gets the
+    view's spec less that selection (`pickerSpecFor`: the box's text when
+    it holds `=v`, `a|b|c` or `""`, else the picker's node in the tree),
+    counted by POST `/api/column_values`, which compiles the spec as
+    build_view does and aggregates without building a view
+    (`Store._column_values_in_spec`). A second view is not an option:
+    `Store._views` evicts any other view for the same source (backlog
+    item 2), which would take the grid's view, or a background search's.
+    This used to open such a column on Whole table so its selection could
+    be widened, and that ignored every other filter: after filtering Host,
+    User still offered every user at whole-table counts, and ticking one
+    Host had ruled out filtered to nothing (the reported bug,
+    tests/ui/test_value_picker_other_filters.py). Lifting only the
+    column's own picks keeps both halves: values the other filters rule
+    out are gone, and values the picks left out are listed, unticked. The
+    spec is the one the view on screen was built from (the cached key),
+    not `currentSpec()`, which differs while a search waits in the
+    background. A contains, regex, comparison or exclusion in the box is
+    not a selection and stays in, so a text filter still narrows its own
+    column's list, which is the way past the cap below. Whole table
+    (`column_values` with no spec) is one click away, because a guess
+    about scope that isn't visible is a lie. Either list is capped at
+    `VALUE_PICKER_LIMIT` (1,000) most-common values, and the panel's Find
+    filters only those client-side (`pickerRows`) — no route takes a
+    search term — so the capped-list warning sends the analyst to a text
+    filter on the column instead of promising Find reaches the rest.
   - **"Everything ticked" is "no filter" only on a list this column's
     filter didn't narrow, and Apply with nothing changed is a no-op.**
     The picker opens on This view for any column whose filter isn't a
@@ -1342,7 +1472,11 @@ see [docs/notes/README.md](README.md) for the whole set.
     (`loadedChecked`) and does nothing when they match; and a changed
     selection that ends up all ticked writes the values out, not a clear,
     when the list is This view and the column has its own filter (box text
-    or the picker's tree node — the two things a clear removes).
+    or the picker's tree node — the two things a clear removes) and that
+    filter is not a value selection. A value selection never narrows This
+    view (it is lifted before counting), so everything ticked on its list
+    is every value the other filters leave, which is no filter at all on
+    the column, and Apply clears it (`state.ownSelectionLifted`).
   - **`bucket_datetime=False`.** `group_summary` day-buckets datetime
     columns, and a `2024-01-05` bucket matches no stored value, so an
     `=`/`in` filter built from one selects nothing. The flag turns the
@@ -1777,6 +1911,34 @@ see [docs/notes/README.md](README.md) for the whole set.
   1.4 s now, and nothing on a second fit. Fit-all asks for the visible
   columns only, so hidden ones cost nothing. No `columns` at all still
   measures every column.
+- **Autofit measures what a timestamp column SHOWS, not what it stores.**
+  Every timestamp format (`TS_FORMATS`) writes the values it reads at one
+  fixed length, `tsFormatLength` (every part zero-padded, the year always
+  four digits), and that can be longer than the file's own text:
+  "6/3/2026 1:02:03" is 16 characters and its `YYYY-MM-DD HH:MM:SS` form
+  19. Fitted to `max(length(...))` of the stored text, that column was
+  cut off at `2026-06-03 01:0…`, right where the seconds start, while As
+  stored showed them in full, which is how it was reported. So
+  `fetchColumnMaxLens` names each datetime column not shown As stored in
+  `reformatted=`, and for those `column_max_lengths` returns the longest
+  value that is NOT a timestamp instead (`untimed_length_sql`: what
+  TS_NORMALIZE cannot read, with GLOBs taking the ISO and US dates out of
+  Python; tests/test_histogram.py holds the two to one answer), the only
+  values such a column still shows as stored. The client takes the larger
+  of that and the format's length. Two more places follow the format: a
+  datetime column's default width (`colWidth`: 190px, or more when the
+  format needs it, which the microsecond one does), and a pick from the
+  header menu, which widens a column with a width of its own when the new
+  format no longer fits (`widenToShow`; never narrows, since a width the
+  analyst chose that still holds the values is theirs). A change of the
+  case's or the machine's format repaints the header with the rows for the
+  default widths but leaves widths of its own alone; `=` refits.
+  The cost is the GLOBs on an ISO or US column (1M rows: 146 and 173 ms,
+  against 75 and 65 for the plain length) and a TS_NORMALIZE per row on
+  anything else, which a column of month-name timestamps pays in full
+  (4.3 s); cached per column and per way of measuring like the plain
+  answer, so only the first fit pays.
+  tests/ui/test_timestamp_widths.py reads the painted cells.
 - **The table menu replaced the tab strip's `▦` column-chooser button**
   (`TABLE_MENU_SECTIONS`/`openTableMenu`: press `C`, or Columns… on a
   table's right-click menu or its ⋯ in the Tables manager). Same registry
@@ -1798,8 +1960,18 @@ see [docs/notes/README.md](README.md) for the whole set.
   starts on the side list, not the filter box**: Up/Down/Home/End walk it
   from the first keystroke, and `C` still closes the menu it opened (a
   caret in a box would take the C as typing, test_modal_toggle.py). The
-  everyday actions (Tables manager, Reset view, Close this tab) are the
-  `.table-menu-foot` under every section. Under 640px the side list
+  everyday actions (Tables manager, Reset view) are the
+  `.table-menu-foot` under every section. **Close this tab is not one of
+  them any more**: it sat at the foot's right-hand end, the slot every
+  other dialog's `.table-menu-strip` gives Cancel or its main action
+  (`.table-menu-close`), under a label that starts like the dialog's own
+  Close, and analysts putting the menu away closed the tab instead,
+  losing its stashed filters, search and sort. It is a Tab field in Name &
+  merge now (`.tm-tab-row`, above Merge so a long merge list never pushes
+  it a scroll down), and the corner stays empty. No confirm: the tab's ✕
+  and the right-click Close this tab don't ask either, and a button in a
+  pane picked on purpose isn't hit by accident. Keep anything that loses
+  work out of that corner. Under 640px the side list
   becomes a wrapping row of tabs without groups or hints. The panes after
   Columns borrow the merge builder's vocabulary (`.mb-stats`, `.mb-seg`,
   `.mb-notes`, `.mb-field`) rather than adding their own.
@@ -1861,6 +2033,20 @@ see [docs/notes/README.md](README.md) for the whole set.
   case file stays in the Case menu (case upkeep, not table upkeep).
   `tablesView` keeps the filter, grouping and sort for the page, so they
   survive a trip into the table menu and back.
+  **Imported** is `sources.imported_at`, which every ingest path and
+  `_create_source_shell` already stamped (a merge's is `merges.created_at`,
+  surfaced under the same key): `time.strftime` local time, to the second,
+  no offset, taken when the import STARTS, since the row is written
+  before the file is read. The list shows it to the minute (`fmtWhen`,
+  which the Sessions dialog's Saved column shares) and the cell's title
+  gives the second and says Imported, Saved or Made (`importedVerb`).
+  Its sort compares the ISO text, newest first, with no time last, and,
+  like every sort here, orders tables within their group. The column has
+  a grid of its own (`.tables-every`) rather than widening `.tables-head`/
+  `.tables-row`'s: the saved-filters list (`sf-head`) draws on that base
+  grid, and an extra track there would shift its columns. It is wider
+  than the stamp so Notes' dash beside it doesn't read as part of the
+  date, and drops out in a narrow window with Tagged and Notes.
   tests/ui/test_tables_manager_panes.py, test_tables_density.py.
 - **The Import dialog is the side-list frame too** (`openImportModal`
   in importer.js, `.import-*` in style.css). The queue is the rail: a
@@ -1900,8 +2086,22 @@ see [docs/notes/README.md](README.md) for the whole set.
     filter, as in Import a folder, not a fixed set of sections.
   - **No intro line.** The empty queue's pane says what to drop and what
     imports; a full one has no line to spare.
+  - **Custom is a mode, not a value** (`delim_mode`, `custom_text` on the
+    queue item; `delimKey` reads them). Which button is pressed can't be
+    worked out from `delimiter` alone: typing `,` into the box would light
+    Comma and hide the box under the caret. The box is hidden with
+    `visibility`, not taken out, so choosing Custom doesn't move the
+    preview. It starts from what the file is split on now (the last
+    preview's `delimiter`), so a detected pipe is two keystrokes from
+    `" | "`. Spaces show as ␣ and tabs as ⇥ in the hint and the foot line
+    (`showDelim`), because `" | "` and `"|"` look alike in a box.
+  - **One line per row has a door to columns**: *Split each line on a
+    delimiter…* switches to Delimited on Custom with the box focused and
+    the header off, since a log rarely has one. The Read as switch to
+    Delimited keeps its old defaults (auto-detect, header on).
   tests/ui/test_import_queue_ui.py, test_iis_queue.py,
-  test_utmp_queue.py, test_xlsx_picker_ui.py, test_text_import_ui.py.
+  test_utmp_queue.py, test_xlsx_picker_ui.py, test_text_import_ui.py,
+  test_custom_delimiter_ui.py.
 - **The home screen's case list is the Tables manager's frame too**
   (`renderHome`, `homeSections`, `buildCasesPane` in home.js; `.home-*`
   in style.css). Sections down the side: Recent (opened in the last 30
@@ -2039,12 +2239,55 @@ see [docs/notes/README.md](README.md) for the whole set.
     on a case that still needs a value says so in a toast, outlines the
     boxes (`.invalid`) and focuses the first, as the old Create did. Enter
     in Name, the path or a variable box is the same click; not in Group,
-    where Enter picks one of the groups its datalist offers.
+    where Enter takes the group highlighted in its list (`comboBox`; it
+    was a datalist, see the theming rules at the top).
   tests/ui/test_new_case_dialog.py, test_case_variables_ui.py,
   test_home_fixes.py, test_quicklook_banner.py.
+- **A case group's folders** — home.js `groupFoldersOf`/`loadCaseGroups`,
+  `groupFolderStrip`; workspace.py `CaseRegistry`'s group folder section;
+  `GET /api/case_groups`, `POST /api/case_groups/folders` (one of `add`,
+  `remove`, `make_first`), and `group`/`group_folders` on
+  `/api/case/current`. A group has a list; the first is where + New case
+  starts a case in the group, and the folder browser pins them all.
+  - **The record lives under `cases.json` → `groups`**, keyed by group
+    name (a group is free text on each case, not a record of its own),
+    so later per-group settings have somewhere to go. `_save` carries it
+    through every other registry write; a write that rebuilt the file
+    from the case list alone dropped it.
+  - **The first case's folder is taken once and kept**:
+    `claim_group_folder` runs after a create, an edit and a quick look's
+    Save as a case (`server._file_in_group`), and does nothing when the
+    group has a folder. A group from before the record reads as its
+    oldest case's folder (lowest id), so every group has one from the
+    start; the first edit writes that down before changing it, so
+    removing it leaves none instead of bringing it back. A record with
+    every folder removed (`folders: []`) is listed, with none, and the
+    next case filed in the group fills it with its own folder. The new
+    case note says so in that state, as it does for a new group.
+  - **+ New case follows the group until the analyst says otherwise.**
+    `dirFrom` is `base` (the cases folder, or the quick look's), `group`
+    or `browse`; a group with a folder moves the path to its first while
+    it isn't `browse` and the path wasn't typed, and leaving the group
+    puts `base` back. The line under the path (`.nc-group-note`) is the
+    one sentence the dialog adds: it says what the group does with the
+    file, which is nowhere else on screen, offers the group's other
+    folders by name (`folderLabels`: the last two parts where two share a
+    name), and, for a path in none of them, **Add this folder to**
+    *group*. That add goes straight to the server, so it needs the folder
+    to exist already, and says so in a toast when it doesn't.
+  - **The folder browser pins the group's folders as `fixed`** (sideRail:
+    first in Pinned, no ☆/✕, its `fixed` word where the pin goes, each
+    by its own name since the group's would say the same on all of them),
+    listed before the places so a group folder that is also the case's
+    folder shows once, as the group's. With no start path it asks
+    `/api/case/current` first and opens in the first folder;
+    `S.lastBrowsePath` still wins once something was picked. `group:
+    null` turns it off (Add folder… on the group's list), and + New
+    case's Browse… passes the dialog's group rather than the open case's.
+  tests/test_case_group_folders.py, tests/ui/test_group_folder_ui.py.
 - **A header set's default layout seeds a table once, so it needs its
-  own way onto the rest** (the table menu's Layout section with the
-  default chosen; columns.js `applyDefaultLayout` is the same as a
+  own way onto the rest** (the table menu's Save & copy layout section
+  with the default chosen; columns.js `applyDefaultLayout` is the same as a
   keymap action, unbound by default). `openSource` reads the default only
   when the table has no layout of its own, and almost every table has one
   by the second visit: a resize, a sort, a hidden column and Reset view
@@ -2056,7 +2299,7 @@ see [docs/notes/README.md](README.md) for the whole set.
   entry and re-places it beside its input with `placeUnorderedColumns`
   (the same helper `openSource` uses), and offers Undo, since nothing
   else brings back the layout it replaced. `defaultLayoutResult` is that
-  computation, shared by applying and the Layout section's preview. A
+  computation, shared by applying and the section's preview. A
   grouped table needs nothing extra: grouped columns stay in `S.order`
   and `visibleCols()` leaves them out (the preview leaves them out too).
   tests/ui/test_apply_default_layout.py.
@@ -2065,11 +2308,11 @@ see [docs/notes/README.md](README.md) for the whole set.
   `copiedOrder`, `copiedColumns`). The header-set default only matches
   identical column sets, and saving one changes what every later import
   opens to, which is wrong for "make this table look like that one". The
-  Layout section's "Take the layout from" lists the default, then tables
-  sharing at least one column, the same header set first, then by columns
-  shared. Shared columns take the other table's order and per-column
-  entry outright (no entry there clears this table's, or a width it never
-  had would survive the copy); a column only this table has keeps its
+  section's "Showing" list starts on this table as it is, then the
+  default, then tables sharing at least one column, the same header set
+  first, then by columns shared. Shared columns take the other table's
+  order and per-column entry outright (no entry there clears this
+  table's, or a width it never had would survive the copy); a column only this table has keeps its
   entry and goes right after the column it follows now, so a derived
   column stays beside its input and an extra column beside its
   neighbour. The other table's order is its saved layout, or its columns
@@ -2080,9 +2323,43 @@ see [docs/notes/README.md](README.md) for the whole set.
   change**: shown, hidden, pinned, unpinned, width (`w`), and "moved" for
   the columns outside the longest run still in their old relative order
   (`movedColumns`), since comparing positions marks every column after
-  one dragged to the top as moved too. Apply layout is greyed when
+  one dragged to the top as moved too. Apply to this table is greyed when
   nothing would change. Applying goes through `replaceLayout`, which
   offers Undo. tests/ui/test_copy_layout_from_table.py.
+- **The section is named for both directions and keeps them apart**
+  (`buildLayoutPanel`, `layoutChanges`, `layoutHint`). It was "Layout",
+  under "This table", beside "Show, hide & order" under "Columns": two
+  names for one subject, and the one called Layout was the one that lays
+  nothing out by hand — the reported confusion. It is "Save & copy
+  layout" now, under Columns, in two blocks that each carry their own
+  button: the default for this header set (what it is for, whether this
+  table matches it, and the button that writes it), then copying a
+  layout onto this table (the Showing list, what would change, Apply to
+  this table). **The Showing list opens on "This table, as it is now"**,
+  with this table's own columns under it and nothing to apply, and stays
+  there until the analyst picks something: it used to open on the
+  default once found, or on the first other table when none was saved,
+  so the pane's first sight was a different table's layout under this
+  table's name — the maintainer's account of what confused people. The
+  default and the tables are under "Copy …" optgroups, so the list says
+  that picking one means copying it. The save button used to sit under the preview of ANOTHER
+  layout, as "Save this layout as the default", where "this layout" read
+  as the previewed one; it is in the default's card now and says
+  "Replace the default with this table's layout" once one is saved, so
+  an overwrite is never silent. Three things follow from `layoutChanges`,
+  which is the one diff of a candidate layout against the table: the
+  card's "differs in N columns" line and the side list's hint (Matches /
+  Differs / No default saved, where it used to say only whether a
+  default existed), the summary line's count by kind ("9 hidden, 5
+  moved, 1 pinned"), and the preview rows. A change is said AS a change
+  — "gets hidden", "moves to 3rd" — because the old preview marked a
+  change with the same word, in the same place, that an unchanged hidden
+  column used for its state. The preview opens on the changed columns
+  alone (What changes) with All columns beside it, kept in a module-level
+  flag for the session; when nothing changes it lists every column under
+  the "already has this layout" line rather than leaving an empty box.
+  `saveDefaultLayout` returns whether the save landed, so the card only
+  re-reads the default when it did. tests/ui/test_layout_section_clarity.py.
 - **Names in Name & merge save as they are typed**, the way the tag
   editor saves: Enter or leaving the box saves, Escape takes back the
   edit (and stops there, so the dialog stays open). The table's nickname
@@ -2146,6 +2423,42 @@ see [docs/notes/README.md](README.md) for the whole set.
   forgotten filter otherwise. The toggle itself is `toggleDuplicateRows()`
   in timeframe.js, shared by the Columns pane button, Filters ▾ and the
   keymap action (no default key). tests/ui/test_hide_duplicate_rows_ui.py.
+- **Hide all is Show all's opposite, with three differences.** Both
+  lists have it (the table menu's Columns pane and the sidebar's list),
+  and both go through `hideAllColumns()` in columns.js. First, the rows
+  stay listed, under **Shown** too: the table menu's pane unticks its
+  boxes in place instead of calling `refresh()` (which redraws the pane
+  and would apply Shown's filter), and the sidebar list adds every row to
+  `dock.keepListed` first. Unticking everything is a step towards
+  ticking a few back, so a list that emptied itself would leave nothing
+  to tick from. Second, it offers **Undo** in a toast, as `replaceLayout`
+  does: the set of shown columns it wipes may have taken a while to
+  choose, and Show all is not the way back to it. The Undo restores the
+  columns that were shown, nothing more; it takes an `onUndo` so the
+  table menu's pane, which does not repaint from `S`, can repaint its
+  boxes if it is still open (the sidebar's list repaints from `S` through
+  `renderHead` as always). Third, a column grouped on is left alone:
+  `hidden` is never set on one (see Hide duplicate rows above), and it
+  comes back on Ungroup. A grid with no column left shows only the gutter
+  and Line; nothing in grid.js needs a column to paint.
+  tests/ui/test_columns_hide_all.py.
+- **saveLayout's 400 ms wait belongs to the table it started on.**
+  `saveLayoutNow` reads `S` when it runs, and `openSource` moves
+  `S.sourceId` to the next table at once but `S.layout`/`S.order` only
+  after `GET /api/layout` answers. A layout change followed by a switch
+  inside the wait (toggle Hide duplicate rows, click another tab) posted
+  the table just left's columns as the next table's layout, and the
+  change itself was never saved: coming back showed it only because the
+  view-state stash carried the toggle, and a reload lost it. So
+  `saveLayout` records `S.sourceId` with the wait, `openSource`,
+  `closeTab`, `closeAllTabs` and `openCaseNow` send a wait still running
+  first (`flushLayoutSave`, which `openSource` awaits before its own
+  layout fetch, so a refresh of the same table reads the change back),
+  and a wait that runs out with another table open, or its own removed,
+  writes nothing. The nightly's flake hunt found it under load, as
+  test_hide_duplicate_rows_ui.py timing out in `layout_saved`;
+  `test_a_change_just_before_a_table_switch_is_saved_to_its_own_table`
+  holds the next table's layout back so the old code fails every run.
 - **`clearAllFilters(seed)`** — Shift+F ("filter to this value and drop the
   rest") is that reset plus one filter, so it goes through the same
   function rather than a second implementation that would forget the
@@ -2169,6 +2482,26 @@ see [docs/notes/README.md](README.md) for the whole set.
   the rows seeded are the ones the grid will show (recentring after a
   page-0 seed painted the target rows as placeholders for a round trip),
   and after the seq/source guards the cursor is re-pointed by identity.
+  **A rebuild that drops a filter never keeps the scroll**, whoever asked
+  for it: `runBuild` compares the spec it is about to build with the one
+  the view on screen was built from (`shownSpec`, the view cache's key),
+  and when `dropsNarrowing` says a column filter, the filter tree, a tag
+  in the tag filter, the timeframe or the search went away, `keepScroll`
+  is turned off. Analysts reported the grid "sometimes" jumping to the
+  top on clearing filters, and the sometimes was the control: Escape in a
+  header box, emptying it, a filter-bar chip's ✕, and the search box
+  emptied all rebuilt with the default `keepScroll: true` (built for
+  typing), so the old offset (usually 0 — a narrow filter's rows fit on
+  one screen) landed on another stretch of the grown view, with the
+  cursor left as a number naming a stranger, or re-pointed off screen
+  with the pane open (the arrow keys then jumped to it, since the cell
+  cursor cold-starts from `S.cursor`). It is in `runBuild` rather than in
+  each handler so a future way to remove a filter can't reintroduce it.
+  Removed, not edited: a box whose text changed still filters, and
+  typing keeps its offset. `z` (`undoFilterChange`) passes `keepScroll:
+  false` itself, since a step back can narrow as well as widen. Pinned by
+  `tests/ui/test_dropping_a_filter_keeps_row.py`, one case per gesture,
+  pane open and closed.
   Three rules. With `keepScroll: true` (header-box typing, a sort click)
   the viewport never moves, so the one thing that would notice a
   re-pointed cursor is an open detail pane (grid.js re-points it at
@@ -2184,10 +2517,16 @@ see [docs/notes/README.md](README.md) for the whole set.
   number; a lookup that failed (a 409 from a view a newer rebuild already
   evicted, a dropped request — `rowPositionIn` returns `undefined`) is
   not that answer and leaves the cursor alone for the next rebuild to
-  resolve. A cursor whose page has left the cache can't be captured at all
-  (`cursorRowAnchor` is null): a `keepScroll: true` rebuild then touches
-  nothing, and a landing at the top clears it, since the number would
-  name a stranger there. `keepRow: false` is for a navigation
+  resolve. A cursor whose page has left the cache (`cursorRowAnchor` is
+  null — the cache keeps ten pages, so this is any big table the analyst
+  has scrolled around in, or a jump whose rows haven't landed) is named by
+  asking the OLD view for the key at its position (`anchorKeyAt`, one
+  `/api/view/keys`, awaited with the picks' lookup before the build is
+  posted, while that view still exists). Before that fallback, "Clear
+  filters" on a big table went to the top and cleared the cursor. Only if
+  that ask fails too is nothing captured: a `keepScroll: true` rebuild
+  then touches nothing, and a landing at the top clears the cursor, since
+  the number would name a stranger there. `keepRow: false` is for a navigation
   that means "the top of a fresh table" (a dashboard drill, `openSource`'s
   first build). The `/api/row_position` GET has its own catch: the chip
   handlers don't await the rebuild, so a 409 from a view a newer rebuild
@@ -2713,7 +3052,30 @@ see [docs/notes/README.md](README.md) for the whole set.
     and its text is the kind alone (the host is a sibling `.tl-host`),
     which `tests/ui/test_timeline_config_builder.py` reads. The memo is
     keyed on `S.sources`, `S.timelineTemplates` and `S.headerNicknames`
-    by identity — each is replaced, never mutated, when it changes.
+    by identity — each is replaced, never mutated, when it changes, but
+    for the tagged counts (next entry), which drop the memo themselves.
+  - **Which tables are on it comes from the build, not from the counts
+    `S.sources` was listed with** (`timelineTables`,
+    `syncTimelineTables`). The overview's table chips, the header's
+    "N of M tables" and the empty state's "Every table is switched off"
+    all ask which tables have tagged rows, and they read
+    `tagged_row_count` off `S.sources`, which is only as new as the last
+    `loadSources`. No tagging path lists the tables again (a hotkey in
+    the grid, a popout, the SQL pane, a watchlist auto-tag), so a table
+    first tagged after the case opened had lines on the Timeline and no
+    chip: switching off every table that was listed still showed its
+    findings, under "0 of 1 tables". `build_timeline` reads every
+    table's count anyway, to pick the tables it unions, and returns them
+    (`tagged_tables`); `buildTimeline` writes them onto `S.sources` (a
+    merge's as its members' sum) before anything reads them, drops the
+    `timelineKinds` memo when a table gained or lost its tagged rows
+    (tagged tables take the palette's first colours), and lists the
+    tables again when the build names one this page never had (one
+    imported from another window). The three readers share
+    `timelineTables()`, the build's own rule (no merge, no failed or
+    still-importing table), so they cannot disagree with each other
+    either. `tests/ui/test_timeline_overview_strip.py` tags a table in
+    its grid after the listing.
   - **The gutter is the grid's**: a stripe per tag, ✎ for a note (the
     page now carries `note`), ⤢ to open. The tag dots it replaces sat in
     the Type column. The raw toggle shows on the line under the mouse or
@@ -2775,6 +3137,14 @@ see [docs/notes/README.md](README.md) for the whole set.
     `flex-wrap: wrap`, and the switches are one group
     (`.timeline-head-acts`, `margin-left: auto`) so they wrap together.
   `tests/ui/test_timeline_timeframe.py`.
+- **The Pivot's timeframe is a third range** (per pivot, in its tab's
+  Filters well; examples/plugins/pivot). It copies the tables' dialog
+  through the plugin context — `winnow.timestampField` is the
+  `timestampField` above, and the bounds are checked by the plugin's own
+  `/timeframe` route rather than parseTimestamp — and reaches `S.timeRange`
+  only through `openFiltered`'s `timeRange`, which SETS the tables' range
+  after `openSource` (before it, a per-table stash would put the arriving
+  table's own range back over it). docs/notes/plugins.md has the rest.
   - **The bars come from the server, the marks from the client.**
     `GET /api/timeline_overview` after each build (and on Tags/Tables);
     the band, the thumb and the selected line's mark are worked out from
@@ -2980,6 +3350,7 @@ see [docs/notes/README.md](README.md) for the whole set.
 
 - **A board paints from its last results, it does not re-run itself** (dashboard.js `cache`, Store `dashboard_widget_cache`) — the shipped KAPE board was 26 widgets, and opening it used to be 26 `POST /api/dashboard/widget/preview` calls, every open, every card drag and every edit of any other card (measured: 26 previews per reopen; the consolidated 10-card board is 1, the live Findings card). `GET /api/dashboards/{id}` returns the widget definitions AND the cached payloads, `render()` paints them at once and runs only the widgets carrying `"live": true`, and `↻ Refresh all` (or Run now in one widget's editor) is what re-runs the rest. Traps, in the order they bite: **widgets had no ids** — position in a JSON list was the only identity and a drag rewrites it, so `Store._mint_widget_ids` assigns one on write and `get_dashboard` back-fills one DETERMINISTICALLY on read (a random back-fill would hand a board that nobody has edited a new key on every open, and it would never see a hit). **The cache cannot live in the widget dict**: `saveToLibrary`, `saveAsProfile` and `upsert_dashboard_by_name` copy widget dicts verbatim into workspace JSON and into other cases, and `set_dashboard_widgets` clears `origin` on every write — so a payload in there would carry case A's numbers into case B and silently un-stamp a plugin-offered board. **The editor's preview must not read the cache** (it runs an unsaved draft, and a preview that answered from the cache is not previewing), which is why caching keys off `dashboard_id`+`widget_id` in the request rather than off `runWidget` — and why the live preview sends `widgetRequest(w)` bare (see the widget-editor entry below). **A cached number with no date on it reads as a live one** — hence the bar's "As of 10:42 · 3 minutes ago", the per-card age in `.dash-mark`, and `Store.data_generation` (source count + row total + max id, read off `sources`, plus `STATE_GENERATION_KEY`, a counter the conclusion writes bump because `row_tags` and `watchlist_hits` are both WITHOUT ROWID and too big to count on every board open), which marks a result stale rather than hiding it. The counter is the half that can be FORGOTTEN, so every writer of those tables bumps it inside its own transaction — the tag delta path and its undo, but also the three writes that replace tag state wholesale and bypass that path (`delete_tag`, `import_session`, `start_new_session`), `upsert_tag` (a tags widget lists one row per definition), and the watchlist's add/delete/scan (a watchlist widget's number is the sum of the hit counts). What it does NOT cover is stated in its docstring rather than left to be discovered. **Staleness is only computed when a board loads**, so a board left open through a twenty-minute import would go on claiming to be current: `markDashboardStale()` is called from the jobs poll and the watchlist scan, and it ASKS the server rather than assuming, so a re-scan that changed nothing does not redden a board that is fine. **A board switch mid-flight** would file the old board's answers under this one's widget ids, so `boardGen` guards the write the way `S.pageGen` guards the page cache — and it guards the board's own load too: `loadWidgets` compares it after its await and tells `showDashboard` not to paint, because for months it only bumped it, and board A answering after board B had been clicked put A's cards under B's name. **What is written back goes to the board it was read from** (`widgetsBoard`), never to `S.dashboardId`: that moves at the click, while the cards on screen — the ones a drag or an edit acts on — are still the previous board's until the new widgets land, so `persist()` saving to `S.dashboardId` wrote board A's cards over board B's own with one drag (`tests/ui/test_dashboard_edit_mode.py`). **A failed ↻ Refresh keeps the numbers**: blanking every card because the server blinked throws away the only thing the cache was for, so a quiet run that fails leaves the card alone and marks it `!3m`. **A card that answered in part is not filed at all**: a widget that fails is reported and not cached so the next open retries it, and `Store._answered_in_full` applies that same rule to a `cells` payload carrying any `cell_errors` entry — cached, one cell that blinked would paint its em dash out of the case file until somebody pressed ↻. Both writers check it (`cache_widget_result`, `refresh_dashboard`) and both say "not filed" the same way, by answering without a `ran_at` — which is already the flag `runWidget` and the editor's Run now key their own cache write off. The cost is a card that can never answer in full (the five registry cells of Logging posture on a case with no RECmd batch) running again on every open, which is what a whole widget in that state already costs.
 
+- **A board's widgets take turns: at most `TURN_SLOTS` (3) out at once, across every window** (core.js `inTurn`, around `runWidget`'s POST). A board opened with nothing cached asks for all of its widgets in one `render()`, and the browser queued the ones it could not send yet: six connections per server for every Winnow window together, one of them the main window's presence stream (see the pop-out entries above). They were sent first in, first out at the same priority as everything else, so every request any window made after them, the grid's rows, a tag, a page popped out into its own window, waited for the whole board. A 12-widget board over a 5.5M-row EVTX table took 19.0 s, and the SQL page popped out meanwhile showed up after 18.5 s. Now the rest of the batch waits in the page instead. The slots are Web Locks (`winnow.turn.0`…`2`), which every window on the origin shares as it shares the connections. A waiter joins every slot's line and withdraws from the others (an `AbortSignal`) once one is granted, so it gets whichever slot frees first. Web Locks need a secure context, which a server reached over plain http from another machine is not; there `localTurn` limits each window on its own. A run still waiting when its board is closed, swapped or reloaded (`boardGen` moved) is not sent at all, and `runWidget` returns `{skipped: true}`; before, the old board's queries all ran to the end ahead of the next board's. Three because, with the main window's stream and the board's three out, that leaves two connections for everything else, and the board itself finished sooner for it, not later: 19.0 s → 16.8 s on that case (medians of three, 4 cores). Anything new that fires a batch of slow requests at once belongs in `inTurn` too. tests/ui/test_dashcache.py holds the previews and counts what goes out.
 - **The widget editor's preview is live, and an answer belongs to a QUESTION, not to a request** (dashboard.js `openWidgetEditor`: `runPreview`, `changed`, `shown`/`asking`). The editor is in the builders' shape now — the question on the left (Data from, What to show, Table, the recipe's picks, Advanced — the SQL, Title), how it looks on the right (Render as chips, Sub-label, a Width segmented control, Run every time and the cost line) above a `.dash-card.dash-preview` that runs the same `draft()` Save stores, `PREVIEW_DELAY_MS` (500) after the last edit, with no Preview button. Things that bite. **Stale answers are dropped by comparing the answer's `questionOf` with the CURRENT draft's**, not by a sequence number bumped per edit: an edit that only changes the look (render, title, sub-label, width) does not ask again — `changed()` repaints the answer already on the card at once — so a counter bumped by that edit would discard the in-flight answer that is still right, and nothing would ever ask for it again. `asking` dedupes the one question already out (edit away and back inside the pause and the answer still paints when it lands). **There is no cancel**: `/api/dashboard/widget/preview` is a sync route with no `op_token`, so a half-typed runaway (a cross join before its WHERE) runs to the end on a server thread; the client only refuses to paint it. Making it stoppable is the SQL pane's recipe — an async route through `_run_pane_query` and an `AbortController` on the fetch — and has not been done. **The preview names no board and no widget**, so the server files nothing and an unsaved draft never replaces the number the board's card is showing (tests/ui/test_widget_editor_preview.py reads the case file's cache back after an Escape). **"Is this dialog still open?" is `b.isConnected && !#modal.hidden`**: Escape hides the modal and leaves its body in the document until the next `modal()` replaces it, so `isConnected` alone says yes to a timer that fires after the dialog closed. The first run is a `setTimeout(…, 0)` for the same reason in reverse — `modal()` unhides only after the builder returns. **A draft that cannot run says why and asks nothing** (`whyNot`: no query, a template whose column the table cannot offer, header sets still loading, a signals card with no cells); an empty answer says what the board will do with it (fold into the empty-cards line, via `emptyStateOf`/`emptyReason`) rather than drawing a box the board never shows. **Run now runs the SAVED widget**, so it repaints the preview only when the draft still asks the saved question. **Names**: `WIDGET_SOURCES` / `WIDGET_RENDERS` (dashwidgets.js) map the stored values to what the editor shows ("A query", "Signals card"; "Number", "Key / value", "Yes / no chips"…); the stored values never change, a source this version has no name for is kept as an extra option rather than becoming "A query" on Save, and an unknown render stays the widget's render with no chip pressed. **Title moved to the bottom of the left pane**, so `#modal .confirm-input` first is the recipe's Value box now — tests select the title by `.dash-title-input`, Render as by `.dash-kinds [data-render]` and Width by `.dash-width [data-span]`. Save widget is `oneAtATime` (it awaits `persist()` before closing, and a double-click pushed the widget twice). tests/ui/test_widget_editor_preview.py.
 
 - **Profiles: a two-pane manager, and a sheet in front of Apply** (bundles.js; `WS.plugin_bundles`, `/api/plugin_bundles/*`). A profile is a kind of case — plugins, boards, a starter watchlist, variable definitions — and the list this replaced was one ellipsised row per profile, with the shipped description pushing Apply and Copy off the end of it. The manager (M) is `.pm` : profiles left with a one-line count summary, the whole selected profile right — every plugin, every board with EVERY widget's render kind and whether it is `live`, the watchlist, the variables. Sections carry `data-sec` (plugins/board/watchlist/variables) because a board section is headed with the board's NAME and "Watchlist" is also the start of a widget title on the shipped board. **The sheet is the point.** Apply sets an explicit on/off override for every installed plugin (so everything not in the profile is turned OFF), upserts boards BY NAME, seeds indicators and starts a scan, and said none of it first. `GET /api/plugin_bundles/{id}/plan` counts each of those against the OPEN CASE — which plugins go on and off and how many stay off, what each board replaces and by how many widgets, which indicators are new and how many tables seeding them scans (`Store.watchlist_scan_sources`, the scan's own predicate, so the number cannot disagree with the scan), which variables are required and unset (a required one with a declared DEFAULT is not among them: the apply creates the row carrying the default, so nothing prompts for it) — and `POST .../apply` takes `parts` from `APPLY_PARTS`, so a board can be taken without the watchlist. The plugins part stays ticked even when the case's set already matches the profile, because applying writes an explicit override per installed plugin and that write is what pins the case against a later machine-wide toggle. **No body still means all four parts**: the new-case dialog's profile list and every script predate the sheet. **"You have edited this board" is answered by `origin`**, which the profile apply now stamps `profile:<name>` — any hand edit clears it (`set_dashboard_widgets`), a board stamped by this profile is its own untouched copy and worth no warning, and a plugin offering a board of the same name still asks, because a profile stamp is not a plugin stamp. A board applied before the stamp existed reads as edited, which errs toward warning. **Which profiles this case has had applied** is a `profiles_applied` case setting (a name → timestamp map) — the badge cannot be inferred from a board of the same name, which the analyst may have built by hand. **One profile exports as one file** (`winnow-profile/1`, `{format, profile}`) the way saved filters already do, minus the id and the `shipped` flag; a SHIPPED profile exports as a copy that records its ancestry. Import REFUSES a key it does not understand rather than dropping it, and refuses a KNOWN key holding the wrong kind of value for the same reason (`PluginBundles.IMPORT_SHAPE`; `save` is permissive by design, so `"plugins": "lateral_movement"` would store one plugin per letter and a string `dashboard` would reach the manager as a board whose widgets cannot be iterated). It never upserts by name either — a file from outside must not overwrite an afternoon's work, so a taken name is suffixed `(imported)`, from a base trimmed to leave room for the suffix, since a 100-character name plus a suffix truncates back to itself and the search for a free name never ends. **Lineage**: a copy records `from_profile`/`from_version` (written by "Copy to edit" and carried through every later edit, since a content comparison would lose the thread on the first edit), `profiles.json` carries a per-profile `version`, `list()` answers `update_available` when the shipped one is newer, and the manager shows one line offering the diff. Taking it is `POST .../take_update`: always a button, never a merge — an analyst's copy and a revised shipped profile can disagree about any part of a board, and a three-way merge of SQL widgets produces a board neither of them wrote. tests/test_profile_export.py and tests/ui/test_profile_manager.py.

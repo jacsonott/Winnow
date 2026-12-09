@@ -56,8 +56,12 @@ from . import combine  # noqa: F401 — registers the multi-column ops (coalesce
 from . import decode  # noqa: F401 — registers the decode ops (URL decode) the same way
 from . import structparse  # noqa: F401 — registers the JSON/XML extraction ops into timeparse.OPERATIONS
 from . import timeparse
+from . import diskspace
+from . import gzipped
 from . import iisread
 from . import kvread
+from . import bodyread
+from . import secureread
 from . import plasoread
 from . import rxguard
 from . import utmpread
@@ -232,6 +236,16 @@ IIS_IMPORT_TYPE = "iis"
 # are recognized by name too, having no extension at all; this token is
 # their folder-scan chip, on by default like IIS_IMPORT_TYPE.
 UTMP_IMPORT_TYPE = "utmp"
+# Body files (TSK's fls -m, UAC's bodyfile.txt, *.body — bodyread.name_says)
+# by name as well, since `bodyfile` has no extension either; this token is
+# their chip, on by default. One under another name is recognized by its
+# first line (looks_like_bodyfile), as a key=value log is.
+BODYFILE_IMPORT_TYPE = "bodyfile"
+# Linux authentication logs (secure, auth.log and their rotations —
+# secureread.name_says), by name as well; this token is their chip, on by
+# default. Unlike the names above, a plugin that claims the file by its
+# extension or a pattern (esxi_logs) still gets it: see secureread.py.
+SECURE_IMPORT_TYPE = "secure"
 # scan_import_directory stops walking once matched+excluded together hit
 # this many entries — same "cap and say so" reasoning as
 # SEARCH_ALL_COUNT_CAP, guarding against an analyst accidentally pointing
@@ -439,12 +453,20 @@ CREATE TABLE IF NOT EXISTS derived_columns (
     status         TEXT NOT NULL DEFAULT 'building',  -- building | ready | partial | error
     parse_failures INTEGER,            -- non-empty inputs that produced NULL; set at backfill end
     created_at     TEXT,
-    inferred_type  TEXT                -- number | text | empty, NULL until looked at; see below
+    inferred_type  TEXT,               -- number | datetime | text | empty, NULL until looked at; see below
+    subsecond      INTEGER             -- 0 | 3 | 6, a timestamp op's fraction digits; NULL until looked at
 );
 -- inferred_type is what a text-valued op's values turned out to be, read
 -- off the drv_ column when a backfill ends (_infer_derived_type). 'number'
 -- is what types the column as one (_derived_col_entry), so sizes and
--- counts captured with a regex sort as numbers rather than as text.
+-- counts captured with a regex sort as numbers rather than as text;
+-- 'datetime' likewise, for values all in the datetime ops' own shape.
+-- subsecond is the timestamp ops' counterpart, read off the values the
+-- same way (_derived_subsecond): how much of a second they carry — 0
+-- (none), 3 (milliseconds) or 6 (finer). The default display format
+-- shows that much of the fraction (tsformat.js's tsFormatFor), so a
+-- millisecond epoch converted to a timestamp isn't shown cut to the
+-- second.
 -- No index on source_id on purpose: this table holds one row per derived
 -- column in the whole case (tens at the very most), so a scan is one page
 -- either way, and at the 64KB page size _tune sets, an index would cost
@@ -483,6 +505,14 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS case_settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+-- The one-time passes over what an older Winnow stored that have run to
+-- the end on this case, by name (Store._retype_number_columns), so the next
+-- open skips them. Not settings: nothing reads a row but the pass that
+-- wrote it, and nothing shows them.
+CREATE TABLE IF NOT EXISTS case_upgrades (
+    name    TEXT PRIMARY KEY,
+    done_at TEXT NOT NULL
 );
 
 -- How far a search index build (build_fts) has got: the first rid not yet
@@ -634,11 +664,27 @@ CREATE TABLE IF NOT EXISTS dashboard_widget_cache (
 """
 
 IDENT_OK = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-NUM_RE = re.compile(r"^-?\d+(\.\d+)?$")
-# Anything that looks like a leading ISO-ish or US date; used only to pick a
-# default sort column and to hint the UI, never to rewrite the stored value.
+# A cell that reads as a number: an integer or a decimal, with a sign, an
+# exponent ("1.5E+09", which Excel and Python write for a big one) and
+# spaces either side (a ", "-delimited export) all allowed. Exactly the
+# text SQLite's CAST(... AS REAL) reads in full, so every CAST gated on
+# this pattern (_numeric_expr, and the plugins that copy it) agrees with
+# type inference on which cells are numbers and what each is worth. No
+# digit grouping: CAST reads "1,234" as 1.0, and in a log it is a list of
+# two numbers ("80,443") as often as it is a thousand.
+NUM_RE = re.compile(r"^\s*[-+]?\d+(\.\d+)?([eE][-+]?\d+)?\s*$")
+# What logs and exporters write in a cell that has no value: W3C and NCSA
+# logs (an IIS or Apache byte count when nothing was sent) and Zeek write
+# "-", exporters "N/A", "null" or "None". Matched after strip() and
+# lower(). A number column may hold them (infer_type): they are not
+# numbers, so _numeric_expr reads them as NULL, which sorts to one edge
+# and matches no comparison, exactly as a blank does.
+NO_VALUE = frozenset({"", "-", "--", "n/a", "na", "null", "(null)", "none", "nil", "nan", "?", "(empty)"})
+# Anything that looks like a leading ISO-ish, US or day-first dashed
+# (dd-mm-yyyy, timeparse.DMY_DATE) date; used only to pick a default sort
+# column and to hint the UI, never to rewrite the stored value.
 # Month-name timestamps ("JUN 23 2026 00:11:00", "23 Jun 2026", "June 23,
-# 2026 5:11 PM", "Jul 28th 2026 01:02:22") — the third recognized family,
+# 2026 5:11 PM", "Jul 28th 2026 01:02:22") — another recognized family,
 # name-first and day-first both, since exporters disagree, with the day's
 # ordinal suffix optional. The alternation is timeparse.MONTH_NAME, strict
 # (a weekday or a random word never matches), and _TS_MONTHS is the number
@@ -652,7 +698,7 @@ _TS_MONTHS = {
     "november": 11, "december": 12,
 }
 DATE_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[ T]|^\d{1,2}/\d{1,2}/\d{4}"
+    r"^\d{4}-\d{2}-\d{2}[ T]|^\d{1,2}/\d{1,2}/\d{4}|^" + timeparse.DMY_DATE +
     r"|^" + _TS_MONTH_NAME + r"\s+\d{1,2}" + timeparse.ORDINAL + r"\s*,?\s*\d{4}"
     r"|^\d{1,2}" + timeparse.ORDINAL + r"\s+" + _TS_MONTH_NAME + r"\s*,?\s*\d{4}",
     re.IGNORECASE)
@@ -953,21 +999,34 @@ def _compiled_regex(pattern: str) -> re.Pattern:
     return rx
 
 
-# Same two shapes DATE_RE recognizes at ingest, capturing time-of-day too
+# Same shapes DATE_RE recognizes at ingest, capturing time-of-day too
 # (all optional groups — a bare date still matches). Kept in sync with
-# tsformat.js's TS_ISO_RE/TS_US_RE/TS_MONTH_RE (parseTimestamp) by hand —
+# tsformat.js's TS_ISO_RE/TS_US_RE/TS_DMY_RE/TS_MONTH_RE (parseTimestamp) by hand —
 # there's no shared module between the two, just the same format families.
 # The 12-hour marker is timeparse.MERIDIEM, after optional fraction digits
 # (not captured: TS_NORMALIZE is whole seconds) — see MERIDIEM for what
-# `\s*(AM|PM|am|pm)?` straight after the seconds got wrong.
-_TS_ISO_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?")
-_TS_US_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})(?:[ ,]+(\d{1,2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?"
+# `\s*(AM|PM|am|pm)?` straight after the seconds got wrong. Between the
+# date and the time is timeparse.DATE_TIME_SEP, and the hour may be one
+# digit in every shape: DATE_RE types a column on its date alone, so a
+# separator or an hour these did not read turned every time in it into
+# midnight (see DATE_TIME_SEP).
+_TS_ISO_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:" + timeparse.DATE_TIME_SEP
+                        + r"(\d{1,2}):(\d{2})(?::(\d{2}))?)?")
+_TS_US_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})(?:" + timeparse.DATE_TIME_SEP
+                       + r"(\d{1,2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?"
                        r"\s*(?:" + timeparse.MERIDIEM + r")?)?")
+# Day-first with dashes, dd-mm-yyyy ("23-06-2026 13:05:01"): the date is
+# timeparse.DMY_DATE (day 1-31 and month 1-12 held in the pattern), the
+# time is the US shape's. Captures (d, mo, y, h, mi, ss, meridiem).
+_TS_DMY_RE = re.compile(r"^" + timeparse.DMY_DATE + r"(?:" + timeparse.DATE_TIME_SEP
+                        + r"(\d{1,2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?"
+                        r"\s*(?:" + timeparse.MERIDIEM + r")?)?")
 _TS_MONTH_RE = re.compile(
     r"^(?:(" + _TS_MONTH_NAME + r")\s+(\d{1,2})" + timeparse.ORDINAL
     + r"|(\d{1,2})" + timeparse.ORDINAL + r"\s+(" + _TS_MONTH_NAME + r"))"
     r"\s*,?\s*(\d{4})"
-    r"(?:[ ,]+(\d{1,2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?\s*(?:" + timeparse.MERIDIEM + r")?)?",
+    r"(?:" + timeparse.DATE_TIME_SEP
+    + r"(\d{1,2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?\s*(?:" + timeparse.MERIDIEM + r")?)?",
     re.IGNORECASE)
 
 
@@ -998,6 +1057,9 @@ def _day_bucket(raw: Any) -> str | None:
     m = _TS_US_RE.match(s)
     if m:
         return f"{int(m.group(3)):04d}-{int(m.group(1)):02d}-{int(m.group(2)):02d}"
+    m = _TS_DMY_RE.match(s)
+    if m:
+        return f"{int(m.group(3)):04d}-{int(m.group(2)):02d}-{int(m.group(1)):02d}"
     m = _TS_MONTH_RE.match(s)
     if m:
         y, mo, d, _, _, _ = _month_parts(m)
@@ -1007,8 +1069,8 @@ def _day_bucket(raw: Any) -> str | None:
 
 def _ts_normalize(raw: Any) -> str | None:
     """Registered as the SQL function TS_NORMALIZE(x) — a zero-padded,
-    lexicographically-sortable "YYYY-MM-DD HH:MM:SS" for a value in either
-    shape _TS_ISO_RE/_TS_US_RE recognize, missing time-of-day treated as
+    lexicographically-sortable "YYYY-MM-DD HH:MM:SS" for a value in any
+    shape _TS_ISO_RE/_TS_US_RE/_TS_DMY_RE/_TS_MONTH_RE recognize, missing time-of-day treated as
     midnight. Powers the timeframe filter's range check (TS_NORMALIZE(col)
     BETWEEN ? AND ?, both bounds run through this same function) — a bare
     text/numeric comparison on the raw stored value would sort the US
@@ -1023,10 +1085,17 @@ def _ts_normalize(raw: Any) -> str | None:
     m = _TS_ISO_RE.match(s)
     if m:
         y, mo, d, h, mi, sec = m.groups()
-        return f"{y}-{mo}-{d} {h or '00'}:{mi or '00'}:{sec or '00'}"
+        # The hour may be one digit ("2026-06-23 1:02:03"); padded, so the
+        # result still sorts as text.
+        return f"{y}-{mo}-{d} {int(h) if h else 0:02d}:{mi or '00'}:{sec or '00'}"
     m = _TS_US_RE.match(s)
     if m:
         mo, d, y, h, mi, sec, ampm = m.groups()
+        hh = timeparse.hour24(int(h) if h else 0, ampm)
+        return f"{int(y):04d}-{int(mo):02d}-{int(d):02d} {hh:02d}:{int(mi or 0):02d}:{int(sec or 0):02d}"
+    m = _TS_DMY_RE.match(s)
+    if m:
+        d, mo, y, h, mi, sec, ampm = m.groups()
         hh = timeparse.hour24(int(h) if h else 0, ampm)
         return f"{int(y):04d}-{int(mo):02d}-{int(d):02d} {hh:02d}:{int(mi or 0):02d}:{int(sec or 0):02d}"
     m = _TS_MONTH_RE.match(s)
@@ -1098,6 +1167,35 @@ def ts_normalize_sql(expr: str) -> str:
     return (f"CASE WHEN typeof({expr}) = 'text' AND {expr} GLOB '{_TS_ISO_GLOB}' "
             f"THEN substr({expr}, 1, 10) || ' ' || substr({expr}, 12, 8) "
             f"ELSE TS_NORMALIZE({expr}) END")
+
+
+# The value starts _TS_ISO_RE and _TS_US_RE read, as GLOBs: the ISO date
+# (the time after it is optional to the regex) and the US date with a one-
+# or two-digit month and day. A TEXT value one of these matches is one
+# TS_NORMALIZE reads, so SQLite can say so without a trip through Python
+# per row; anything else (a month name, padding, no timestamp at all)
+# still asks TS_NORMALIZE, so the two cannot disagree.
+_TS_READ_GLOBS = (
+    "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*",
+    *(f"{mo}/{d}/[0-9][0-9][0-9][0-9]*"
+      for mo in ("[0-9]", "[0-9][0-9]") for d in ("[0-9]", "[0-9][0-9]")),
+)
+
+
+def untimed_length_sql(expr: str) -> str:
+    """LENGTH(expr) for a value TS_NORMALIZE cannot read, NULL for one it
+    can. MAX() of it is the longest value a REFORMATTED datetime column
+    still shows as stored: tsformat.js's formatTimestamp writes every
+    value parseTimestamp (TS_NORMALIZE's client twin) reads at the
+    format's own fixed length, which the client knows, and leaves the
+    rest exactly as they are. Autofit needs the larger of the two; the
+    plain MAX(LENGTH()) measured the stored text instead, so a column of
+    "6/3/2026 1:02:03" was fitted to 16 characters and shown as
+    "2026-06-03 01:0…" (docs/notes/ui.md). `expr` appears several times;
+    pass a column reference."""
+    globs = " OR ".join(f"{expr} GLOB '{g}'" for g in _TS_READ_GLOBS)
+    return (f"CASE WHEN typeof({expr}) = 'text' AND ({globs}) THEN NULL "
+            f"WHEN TS_NORMALIZE({expr}) IS NULL THEN LENGTH({expr}) END")
 
 
 # The Timeline's summary line (see build_timeline). Both caps are about a
@@ -1184,6 +1282,9 @@ def _tl_details(lead: Any, *pairs: Any) -> str:
 WEBKIT_EPOCH_OFFSET_US = 11_644_473_600_000_000
 
 
+_UNIX_EPOCH_UTC = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
 def _webkit_to_iso(value: Any) -> str | None:
     """Chrome/WebKit timestamp -> ISO 8601 UTC string, or None if `value`
     doesn't actually look like one in that format. Used two ways: to
@@ -1192,19 +1293,45 @@ def _webkit_to_iso(value: Any) -> str | None:
     — to screen candidate columns for that option's default-checked state
     in preview_sqlite_tables (a column counts as "likely a WebKit
     timestamp" if most of its sampled values round-trip through here to a
-    plausible date)."""
+    plausible date).
+
+    Every microsecond the value has is kept ("…T13:07:00.123456Z"). It
+    used to be cut to the millisecond, so two visits a few hundred
+    microseconds apart imported as the same time. And in integers: a WebKit
+    value has 17 digits, past what the float `unix_us / 1_000_000` holds,
+    which is the same thing timeparse's webkit_epoch op does."""
     try:
         v = int(value)
     except (TypeError, ValueError):
         return None
     unix_us = v - WEBKIT_EPOCH_OFFSET_US
     try:
-        dt = datetime.datetime.fromtimestamp(unix_us / 1_000_000, tz=datetime.timezone.utc)
+        dt = _UNIX_EPOCH_UTC + datetime.timedelta(microseconds=unix_us)
     except (OverflowError, OSError, ValueError):
         return None
     if dt.year < 1990 or dt.year > 2100:  # in range arithmetically but not a plausible date
         return None
-    return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+
+
+def _writes_timestamps(op_id: str) -> bool:
+    """Whether a derive op writes timestamps in the canonical shape — the
+    ones whose fraction of a second Store._derived_subsecond reads. Not a
+    duration (a number of seconds), not a text op (even one whose values
+    turn out to be timestamps: a coalesce shows each row as its own
+    table's column does), and not an op this install doesn't have."""
+    op = timeparse.OPERATIONS.get(op_id)
+    return bool(op) and op.get("value_type") == "datetime" and op.get("derived_kind", "datetime") == "datetime"
+
+
+def _subsecond_digits(iso: str) -> int:
+    """_derived_subsecond's answer for one "…:SS.ffffff…" value: 6 when a
+    digit past the millisecond is set, 3 when only the milliseconds are, 0
+    when there is no fraction or it is all zeros."""
+    _, dot, frac = iso.rstrip("Z").partition(".")
+    if not dot or not frac.strip("0"):
+        return 0
+    return 6 if frac[3:].strip("0") else 3
 
 
 
@@ -1284,10 +1411,13 @@ def looks_binary(path: str) -> bool:
     turn an .exe or an .evtx into a million rows of mojibake. A UTF-16 BOM
     is exempt: that encoding IS text with NULs in it (sniff_text_encoding
     reads it correctly). BOM-less UTF-16 reads as binary here, which is
-    the same "left alone" call sniff_text_encoding makes."""
+    the same "left alone" call sniff_text_encoding makes.
+
+    A gzipped file is judged by what is INSIDE it (gzipped.head — every
+    probe here is), since compressed bytes are always full of NULs: a
+    rotated auth.log.1.gz would have been turned away as binary."""
     try:
-        with open(path, "rb") as f:
-            head = f.read(8192)
+        head = gzipped.head(path, 8192)
     except OSError:
         return False
     if head[:2] in (b"\xff\xfe", b"\xfe\xff"):
@@ -1305,14 +1435,30 @@ def looks_like_utmp(path: str) -> bool:
     records (utmpread.looks_like) — wtmp copied out as evidence.bin. Asked
     about the same files looks_like_kv_log is (a name no reader claims), so
     a renamed wtmp is read as one instead of refused as binary. Reads the
-    first utmpread.PROBE_BYTES, the import queue's own probe size."""
+    first utmpread.PROBE_BYTES, the import queue's own probe size — of
+    what is inside a gzipped file (wtmp.gz), whose records are what the
+    layout has to be read off."""
     try:
-        with open(path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
-            head = f.read(utmpread.PROBE_BYTES)
+        head, ended = gzipped.head_and_end(path, utmpread.PROBE_BYTES)
+        size = len(head) if ended else (gzipped.uncompressed_size(path) or os.path.getsize(path))
     except OSError:
         return False
     return utmpread.looks_like(head, size)
+
+
+def looks_like_bodyfile(path: str) -> bool:
+    """Whether a text file's first line is a body file line
+    (bodyread.looks_like): an fls -m listing saved as anything.txt, or
+    with no extension. Asked about the same files looks_like_kv_log is,
+    after it (a FortiGate line is never a body file line, or the other
+    way round), and decoded as the import would decode it — from inside a
+    gzipped file (bodyfile.txt.gz), as every probe here reads."""
+    try:
+        head, ended = gzipped.head_and_end(path, KV_PROBE_BYTES)
+    except OSError:
+        return False
+    text, _ = decode_text_sample(head, complete=ended)
+    return bodyread.looks_like(text)
 
 
 def looks_like_kv_log(path: str) -> bool:
@@ -1322,13 +1468,13 @@ def looks_like_kv_log(path: str) -> bool:
     by its name (it would be raw text, or a .txt sniffed as delimited) —
     the server's router, the folder scan, the import queue's
     /api/ingest/recognise — and before plugin formats, as an IIS name is.
-    Decoded as the import would decode it."""
+    Decoded as the import would decode it, from inside a gzipped file
+    (a FortiGate log arrives rotated as often as not)."""
     try:
-        with open(path, "rb") as f:
-            head = f.read(KV_PROBE_BYTES)
+        head, ended = gzipped.head_and_end(path, KV_PROBE_BYTES)
     except OSError:
         return False
-    text, _ = decode_text_sample(head, complete=len(head) < KV_PROBE_BYTES)
+    text, _ = decode_text_sample(head, complete=ended)
     return kvread.looks_like(text)
 
 
@@ -1670,10 +1816,18 @@ def _ingest_record(kind: str, **options) -> str:
     a session names rows by rid, so the re-import has to produce the same
     rows in the same order, and the defaults do not (a headerless CSV
     gains a header and every rid slides by one). `kind` names a Store
-    reader: csv, text, json, sqlite, xlsx, plaso, iis, kv, utmp — or rows, for a table
+    reader: csv, text, json, sqlite, xlsx, plaso, iis, kv, utmp, bodyfile, secure — or rows, for a table
     produced in-process (a plugin's parser, a SQL save), which nothing
     here can re-run."""
     return json.dumps({"kind": kind, **{k: v for k, v in options.items() if v is not None}})
+
+
+def _given_types(column_types, ncols: int) -> dict[int, str]:
+    """The types a positional `column_types` list sets ({index: type}): the
+    ones the import preview or a plugin's parser named. Any other entry
+    (None, a word that is no type, a position past the last column) leaves
+    that column's type to inference, as it always did."""
+    return {i: t for i, t in enumerate((column_types or [])[:ncols]) if t in ("text", "number", "datetime")}
 
 
 def _valid_column_type_map(column_types) -> bool:
@@ -1833,6 +1987,81 @@ def _csv_rows(lines: Iterable[str], delimiter: str, *, escape_nul: bool | None =
     return reader, rows()
 
 
+def check_delimiter(delimiter: str | None) -> None:
+    """Refuse a delimiter no import could split on, with words the
+    import window can show. None is fine (it asks for a sniff).
+
+    Any other text is a delimiter: one character goes to the csv reader
+    the presets use, more than one to _LiteralRows. What's refused can't
+    work either way — a line break (a line is what a delimiter splits,
+    and csv refuses one too), the double quote alone (it's the quote
+    character, and csv refuses that pair as well), and NUL and the two
+    noncharacters _csv_rows uses to carry NULs past 3.10's parser, which
+    a delimiter holding one would scramble."""
+    if delimiter is None:
+        return
+    if not isinstance(delimiter, str) or delimiter == "":
+        raise ValueError("The delimiter is empty: type the character or characters to split on")
+    if "\n" in delimiter or "\r" in delimiter:
+        raise ValueError("A delimiter can't hold a line break: each line is what it splits")
+    if delimiter == '"':
+        raise ValueError('The double quote (") marks quoted fields, so it can\'t be the delimiter on its own')
+    if any(c in delimiter for c in ("\0", _NUL_ESC, _NUL_MARK)):
+        raise ValueError("A delimiter can't hold a NUL character")
+
+
+class _LiteralRows:
+    r"""Rows from lines split on a delimiter longer than one character
+    (" | ", "||", " :: "), which the csv module can't take — it wants
+    exactly one character. The line is split as written: quotes are not
+    special, so a stray " in a log line can't swallow the lines after it
+    the way it can in csv (docs/notes/ingest.md). A line ends at \n and
+    nowhere else, as in raw text (_text_line, and the file is opened with
+    newline="\n"), so a \r inside a logged value can't forge a row.
+
+    Once the table's width is known (`fit`, from the header or first
+    row), a longer line is split that many times and no more: what's left
+    stays in the last column with its delimiters, rather than being cut
+    off the way csv's ragged rows are trimmed. A log's message is the
+    last field and the one that holds the delimiter by accident.
+
+    `line_num` counts lines read, as csv.reader's does."""
+
+    def __init__(self, lines: Iterable[str], delimiter: str):
+        self._lines = iter(lines)
+        self._delimiter = delimiter
+        self._maxsplit = -1
+        self.line_num = 0
+
+    def fit(self, ncols: int) -> None:
+        self._maxsplit = max(ncols - 1, 0)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> list[str]:
+        line = next(self._lines)
+        self.line_num += 1
+        return _text_line(line).split(self._delimiter, self._maxsplit)
+
+
+def _delimited_rows(lines: Iterable[str], delimiter: str):
+    """`(reader, rows)` for any delimiter: _csv_rows for one character,
+    _LiteralRows for more. The reader is returned for its line_num, and
+    for `fit` when it has one."""
+    if len(delimiter) == 1:
+        return _csv_rows(lines, delimiter)
+    reader = _LiteralRows(lines, delimiter)
+    return reader, reader
+
+
+def _fit_rows(reader, ncols: int) -> None:
+    """Tell a _LiteralRows reader the table's width once it is known; a
+    csv reader has nothing to be told."""
+    if isinstance(reader, _LiteralRows):
+        reader.fit(ncols)
+
+
 def _first_nonblank_row(reader: Iterable[list[str]]) -> list[str]:
     """The first row with anything in it — the header, or (without one)
     the row that fixes the table's width. Leading blank rows are skipped:
@@ -1866,17 +2095,77 @@ def _sql_text_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+# The shape every datetime derive op writes (timeparse._fmt), to the
+# second: a fraction after it is ".digits". _sql_is_canonical_ts.
+_CANONICAL_TS_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]"
+
+
+def _sql_is_canonical_ts(expr: str) -> str:
+    """`expr` is a timestamp exactly as the datetime derive ops write one:
+    "YYYY-MM-DD HH:MM:SS", or that, a dot, and nothing but digits. Every
+    reader of a derived datetime column takes it in this shape — sorted
+    and compared as stored, never through TS_NORMALIZE — so this is what a
+    text-valued derived column has to hold throughout to be typed datetime
+    (Store._infer_derived_type). GLOB, not REGEXP: it stays in C, and the
+    answer for a timestamp column is a scan of every value. A fraction of
+    any length is allowed (EvtxECmd writes seven digits), since one sorts
+    against another, and against none, correctly as text."""
+    return (f"({expr} GLOB '{_CANONICAL_TS_GLOB}' OR ({expr} GLOB '{_CANONICAL_TS_GLOB}.[0-9]*' "
+            f"AND NOT substr({expr}, 21) GLOB '*[^0-9]*'))")
+
+
+def _sql_has_value(expr: str) -> str:
+    """_has_value in SQL: `expr` is not NULL, blank or a NO_VALUE
+    placeholder. TRIM names the whitespace str.strip() takes off; LOWER
+    folds ASCII only, which is all NO_VALUE holds."""
+    words = ", ".join(_sql_text_literal(w) for w in sorted(NO_VALUE))
+    return f"(LOWER(TRIM({expr}, ' \t\r\n')) NOT IN ({words}))"
+
+
 # The merged view's optional "which table did this row come from" column.
 # Not stored anywhere: every member projects its own label as a constant.
 MERGE_SOURCE_COLUMN = "From table"
 MERGE_COLUMN_MODES = ("all", "shared")
 
 
+def _has_value(v) -> bool:
+    """Whether a cell says something: not NULL, blank or a NO_VALUE
+    placeholder such as "-". Text only: a BLOB a SQLite import carried
+    over is not a cell any number rule applies to."""
+    return isinstance(v, str) and v.strip().lower() not in NO_VALUE
+
+
+# infer_type's number test before NO_VALUE and the wider NUM_RE: what an
+# import typed a column by until then. Only _said_text uses it.
+_OLD_NUM_RE = re.compile(r"^-?\d+(\.\d+)?$")
+
+
+def _said_text(values: list) -> bool:
+    """Whether infer_type as it was before NO_VALUE typed these cells text.
+    A column stored as text that it would have called a number or a
+    datetime was declared text (by the analyst, or by the reader that
+    made it), not inferred, so Store._retype_number_columns leaves it."""
+    vals = [v for v in values if v not in (None, "")]
+    if vals and all(isinstance(v, str) and _OLD_NUM_RE.match(v) for v in vals):
+        return False
+    return infer_type(vals) != "datetime"
+
+
 def infer_type(values: Iterable[str]) -> str:
+    """A column's type from a sample of its cells. A number column is one
+    whose every cell that has a value (_has_value) is a number, and that
+    has at least one: an IIS byte count with "-" where nothing was sent,
+    or a size column with an "N/A" in it, is still a number column. It
+    used to need every non-blank cell to be a number, so one "-" in the
+    sample made the column text, and it sorted 10 before 9. A datetime
+    column is one where at least 80% of the non-blank cells look like
+    timestamps. Anything else is text, including a sample with nothing in
+    it (Store._type_past_sample looks further for those)."""
     vals = [v for v in values if v not in (None, "")]
     if not vals:
         return "text"
-    if all(NUM_RE.match(v) for v in vals):
+    said = [v for v in vals if _has_value(v)]
+    if said and all(NUM_RE.match(v) for v in said):
         return "number"
     if sum(1 for v in vals if DATE_RE.match(v)) >= max(1, int(len(vals) * 0.8)):
         return "datetime"
@@ -2129,7 +2418,11 @@ def _kept_error(e: Exception, total: int) -> Exception:
     """A reader's failure part-way through, saying how many rows it kept
     (ingest_csv's message), so the analyst can tell the table in the list
     is partial. With nothing kept the error is the reader's own: the table
-    is dropped, and there is nothing to add."""
+    is dropped, and there is nothing to add. A full disk says so instead
+    (diskspace.stopped_error), and _settle_failed_ingest removes the rows."""
+    full = diskspace.stopped_error(e, total)
+    if full is not None:
+        return full
     if not total:
         return e
     error = ValueError(f"{e} — import stopped there; the {total:,} rows before it were kept")
@@ -2278,45 +2571,129 @@ def _json_column_plan(keys: list[str]) -> tuple[list[str], Callable[[dict], list
     return sanitize_columns(kept + [JSON_OVERFLOW_COLUMN]), row_of
 
 
+JSON_LINES_EXTENSIONS = (".jsonl", ".ndjson")
+# How much of the start of any other JSON file _json_file_is_lines reads
+# to tell JSON Lines from one document — the encoding probe's size, so
+# the one read answers both. Records are rarely a fraction of this; a
+# first line longer than all of it is _json_lines_after_all's case.
+JSON_SHAPE_PROBE_BYTES = ENCODING_PROBE_BYTES
+# Non-blank lines of that head it tries to parse, at most.
+_JSON_SHAPE_PROBE_LINES = 20
+
+
+def _parses_alone(line: str) -> bool:
+    try:
+        _json_loads(line)
+    except ValueError:      # JSONDecodeError, including "nested too deeply"
+        return False
+    return True
+
+
+def _head_is_json_lines(text: str, complete: bool) -> bool:
+    """Whether `text`, the start of a file (all of it if `complete`), is
+    JSON Lines rather than one JSON document: its first line is a whole
+    JSON value with more after it, or two non-blank lines in a row each
+    are one. Neither can happen in a valid document — JSON values end
+    where they end, strings can't span lines, and two values in a row
+    need a comma between them — so this never takes a document json
+    would have read. The second rule is for a file whose first line is
+    broken (a write cut off, a header line some tool puts on top): it
+    reads as JSON Lines, and that line is counted as unreadable."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    cut = "" if complete else lines.pop()    # may end past the head
+    whole = [ln.strip() for ln in lines if ln.strip()][:_JSON_SHAPE_PROBE_LINES]
+    prev = False
+    for i, line in enumerate(whole):
+        ok = _parses_alone(line)
+        if ok and (prev or (i == 0 and (len(whole) > 1 or cut.strip()))):
+            return True
+        prev = ok
+    return False
+
+
+def _json_file_is_lines(path: str) -> bool:
+    """`.jsonl` and `.ndjson` are JSON Lines by name. A `.json` is asked
+    its first lines (_head_is_json_lines): plenty of tools write JSON
+    Lines under `.json` (Velociraptor, cloud audit-log exports, `jq -c`),
+    and read as one document those failed at line 2 with "Extra data"."""
+    if os.path.splitext(path)[1].lower() in JSON_LINES_EXTENSIONS:
+        return True
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(JSON_SHAPE_PROBE_BYTES)
+            complete = len(raw) < JSON_SHAPE_PROBE_BYTES or not f.read(1)
+    except OSError:
+        return False
+    # errors="replace", not TEXT_DECODE_ERRORS: the cp1252 fallback count
+    # is the import's report of what it read, and this read is not it.
+    enc = _encoding_for_head(raw, complete)
+    text = codecs.getincrementaldecoder(enc)(errors="replace").decode(raw, final=complete)
+    return _head_is_json_lines(text, complete)
+
+
+def _json_lines_after_all(text: str, e: json.JSONDecodeError) -> bool:
+    """Whether a document that failed to parse is JSON Lines the head
+    probe couldn't see: its first value fills one line and the "extra
+    data" json stopped at starts on a later one — a first line longer
+    than JSON_SHAPE_PROBE_BYTES. A pretty-printed value followed by
+    another is not, and keeps json's own error."""
+    if e.msg != "Extra data":
+        return False
+    first = text[:e.pos].rstrip()
+    return "\n" in text[len(first):e.pos] and "\n" not in first.strip()
+
+
+def _iter_json_lines(lines: Iterable[str], bad: dict | None) -> Iterator[dict]:
+    for lineno, line in enumerate(lines, start=1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = _json_loads(line)
+        except json.JSONDecodeError as e:
+            # Same philosophy as CSV's ragged rows: one broken line
+            # (a truncated write, a log rotation seam) must not cost
+            # the analyst the million good lines around it. Counted
+            # and reported, never silent — and if the CALLER passes
+            # no collector (bad=None), the old raise stands, with
+            # the FILE line number the analyst needs rather than
+            # json's useless "line 1" of the single line.
+            if bad is None:
+                raise ValueError(f"Line {lineno}: {e.msg}") from e
+            bad["count"] += 1
+            if bad["count"] == 1:
+                bad["first_line"], bad["first_error"] = lineno, e.msg
+            continue
+        yield obj if isinstance(obj, dict) else {"value": obj}
+
+
 def _iter_json_records(path: str, bad: dict | None = None) -> Iterable[dict]:
-    """Yields one dict per record. `.jsonl`/`.ndjson` (one JSON value per
-    line — the genuinely streamable shape, never loaded fully into memory)
-    vs a single `.json` document (a JSON array of records, a single record
-    object, or — tolerated rather than rejected — a bare scalar/array of
-    scalars, wrapped as {"value": ...} so it still lands as one column
-    instead of erroring out). A whole `.json` document has to be parsed in
-    one shot (no generic streaming parser in the standard library), so
-    unlike CSV/JSONL ingest, memory use scales with file size for that
-    shape — acceptable at the scale this tool already targets (CLAUDE.md's
-    "Known limits" already documents ingest as not built for huge files
-    without extra tooling)."""
-    ext = os.path.splitext(path)[1].lower()
-    if ext in (".jsonl", ".ndjson"):
+    """Yields one dict per record. JSON Lines (one JSON value per line —
+    the genuinely streamable shape, never loaded fully into memory: any
+    `.jsonl`/`.ndjson`, and a `.json` whose content is that shape, see
+    _json_file_is_lines) vs a single `.json` document (a JSON array of
+    records, a single record object, or — tolerated rather than rejected —
+    a bare scalar/array of scalars, wrapped as {"value": ...} so it still
+    lands as one column instead of erroring out). A whole `.json` document
+    has to be parsed in one shot (no generic streaming parser in the
+    standard library), so unlike CSV/JSONL ingest, memory use scales with
+    file size for that shape — acceptable at the scale this tool already
+    targets (CLAUDE.md's "Known limits" already documents ingest as not
+    built for huge files without extra tooling)."""
+    if _json_file_is_lines(path):
         with open(path, "r", encoding=sniff_text_encoding(path), errors=TEXT_DECODE_ERRORS) as f:
-            for lineno, line in enumerate(f, start=1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = _json_loads(line)
-                except json.JSONDecodeError as e:
-                    # Same philosophy as CSV's ragged rows: one broken line
-                    # (a truncated write, a log rotation seam) must not cost
-                    # the analyst the million good lines around it. Counted
-                    # and reported, never silent — and if the CALLER passes
-                    # no collector (bad=None), the old raise stands, with
-                    # the FILE line number the analyst needs rather than
-                    # json's useless "line 1" of the single line.
-                    if bad is None:
-                        raise ValueError(f"Line {lineno}: {e.msg}") from e
-                    bad["count"] += 1
-                    if bad["count"] == 1:
-                        bad["first_line"], bad["first_error"] = lineno, e.msg
-                    continue
-                yield obj if isinstance(obj, dict) else {"value": obj}
+            yield from _iter_json_lines(f, bad)
         return
     with open(path, "r", encoding=sniff_text_encoding(path), errors=TEXT_DECODE_ERRORS) as f:
-        data = _json_load(f)
+        text = f.read()
+    try:
+        data = _json_loads(text)
+    except json.JSONDecodeError as e:
+        if not _json_lines_after_all(text, e):
+            raise
+        # Already read whole, so it is read from memory, not again from disk.
+        yield from _iter_json_lines(io.StringIO(text), bad)
+        return
     if isinstance(data, list):
         for obj in data:
             yield obj if isinstance(obj, dict) else {"value": obj}
@@ -3170,6 +3547,48 @@ def case_session_document_problem(doc: Any) -> str | None:
     return None
 
 
+def reads_gzipped(method):
+    """Wraps an ``ingest_*(path, ...)`` so that a gzipped single file —
+    ``events.json.gz``, ``auth.log.1.gz`` — is read from a decompressed
+    copy in a private temp directory (winnow/gzipped.py), removed when the
+    import returns. Every reader in the app wants a real file on disk, and
+    the copy is written under the INNER name, which is what the readers
+    recognised by name (an IIS log's format, a workbook sheet's
+    ``<stem>.<sheet>`` name, a plugin's log type) read their meaning from.
+
+    One decorator rather than a line in each caller: the import jobs, a
+    session re-import, the file-association quick look and the by-path
+    routes all hand a path to these methods, and a reader that only
+    worked compressed from the one caller that remembered is worse than
+    none. The job worker decompresses first anyway (one copy for a
+    multi-table job, plus progress and cancellation while it runs), which
+    makes this a cheap two-byte check there.
+
+    The TABLE still records the ``.gz`` it came from, not the copy — the
+    mechanism an upload's spool already uses (``record_upload_path``), in
+    a ``finally`` so rows a failed read committed say so too. Its
+    ``file_hash`` is the copy's: the fingerprint of the CONTENT, so the
+    same evidence has one fingerprint compressed or not and a session
+    recorded against ``events.json`` matches a case that imported
+    ``events.json.gz`` (invariant #10 — the hash names the file, and two
+    tables sharing one are already told apart by name, columns and row
+    count)."""
+    @functools.wraps(method)
+    def wrapper(self, path, *args, **kwargs):
+        if not path or not gzipped.is_gzip(path):
+            return method(self, path, *args, **kwargs)
+        real_path = os.path.abspath(path)
+        with gzipped.decompressed(path) as real:
+            try:
+                rec = method(self, real, *args, **kwargs)
+            finally:
+                with contextlib.suppress(sqlite3.Error):
+                    self.record_upload_path(real, real_path)
+        rec["path"] = real_path
+        return rec
+    return wrapper
+
+
 class Store:
     FTS_BUILD_CONCURRENCY = 2  # trigram builds are CPU/writer-bound; more just thrash
 
@@ -3350,8 +3769,13 @@ class Store:
             # ...and derived_columns.inferred_type. NULL on every column a
             # case already has, which _type_unlooked_derived_columns fills
             # in on a thread of its own once the case is open.
-            if not any(r[1] == "inferred_type" for r in self.db.execute("PRAGMA table_info(derived_columns)")):
+            derived_cols = {r[1] for r in self.db.execute("PRAGMA table_info(derived_columns)")}
+            if "inferred_type" not in derived_cols:
                 self.db.execute("ALTER TABLE derived_columns ADD COLUMN inferred_type TEXT")
+            # ...and derived_columns.subsecond, filled in by the same
+            # open-time pass for the timestamp columns a case already has.
+            if "subsecond" not in derived_cols:
+                self.db.execute("ALTER TABLE derived_columns ADD COLUMN subsecond INTEGER")
             # The single-row `dashboard` becomes one named "Dashboard" entry
             # the first time a case with that older shape is opened.
             has_named = self.db.execute("SELECT 1 FROM dashboards LIMIT 1").fetchone()
@@ -3394,6 +3818,9 @@ class Store:
         self._histogram_widths: dict[tuple, int] = {}
         # _column_is_date_led's answers, (source_id, column) -> bool.
         self._date_led: dict[tuple[int, str], bool] = {}
+        # _text_sorts_by_time's answers, (source_id, column) -> bool. Same
+        # reasoning: a source table's values never change after import.
+        self._text_sorts_by_time_cache: dict[tuple[int, str], bool] = {}
         self._histogram_widths_lock = threading.Lock()
         # time_histogram's answers by the ROWS a view holds rather than by
         # view id, so a sort or a filter cleared back to the whole table
@@ -3409,7 +3836,7 @@ class Store:
         # changed. Scratch, not evidence — it lives in the views database
         # (invariant #3) and dies with the process, same as a view.
         self._undo: list[dict] = []
-        self._maxlen_cache: dict[int, tuple[tuple, dict[str, int]]] = {}
+        self._maxlen_cache: dict[int, tuple[tuple, dict[tuple[str, bool], int]]] = {}
         self._fts_threads: dict[int, _QueuedBuild] = {}
         self._fts_failures: set[tuple[int, str]] = set()   # logged once each (_build_fts_worker)
         self._index_threads: dict[tuple[int, str, str], _QueuedBuild] = {}
@@ -3434,6 +3861,9 @@ class Store:
         # The open-time typing pass over derived columns nothing has
         # typed yet (_type_unlooked_derived_columns). Joined by close().
         self._derived_typer: threading.Thread | None = None
+        # The open-time pass that types the number columns an older import
+        # typed text (_retype_number_columns). Joined by close().
+        self._number_typer: threading.Thread | None = None
         # Search-all job state. Its own lock, not self.lock: the worker
         # mutates the job record between per-source counts, and making that
         # wait on the connection lock would reintroduce exactly the
@@ -3520,6 +3950,7 @@ class Store:
         self._build_waiting = 0   # builds for the open table queued on the writer
         self._downgrade_legacy_fts()
         self._type_unlooked_derived_columns()
+        self._retype_number_columns()
 
     def _downgrade_legacy_fts(self) -> None:
         """Sources whose fts_<id> predates the current index shape still
@@ -3579,13 +4010,24 @@ class Store:
         long, and every click after it was dropped as a second open. Until
         a column's answer lands it reads as the op's own type ('text'),
         which is what every derived column read as before it was typed at
-        all."""
+        all.
+
+        A timestamp column is looked at the same way for how much of a
+        second it carries (subsecond NULL, _derived_subsecond): until its
+        answer lands it is shown in the plain display format, as every
+        timestamp column was before that was recorded."""
         with self.lock:
             rows = self.db.execute(
-                "SELECT id, source_id, name, op_id FROM derived_columns "
-                "WHERE inferred_type IS NULL AND status IN ('ready', 'partial')").fetchall()
-        todo = [dict(r) for r in rows
-                if (timeparse.OPERATIONS.get(r["op_id"]) or {}).get("value_type") == "text"]
+                "SELECT id, source_id, name, op_id, inferred_type, subsecond FROM derived_columns "
+                "WHERE (inferred_type IS NULL OR subsecond IS NULL) "
+                "AND status IN ('ready', 'partial')").fetchall()
+        todo = []
+        for r in rows:
+            op = timeparse.OPERATIONS.get(r["op_id"]) or {}
+            if r["inferred_type"] is None and op.get("value_type") == "text":
+                todo.append({**dict(r), "look": "type"})
+            elif r["subsecond"] is None and _writes_timestamps(r["op_id"]):
+                todo.append({**dict(r), "look": "subsecond"})
         if todo:
             t = threading.Thread(target=self._type_derived_worker, args=(todo,),
                                  name="winnow-derived-types", daemon=True)
@@ -3600,14 +4042,19 @@ class Store:
             # (it reads as text, as it did before), not the case's. So is a
             # scan the case closing interrupts: the column stays NULL, and
             # the next open looks again.
+            # The column it records the answer in: the same guard either way.
+            field = "subsecond" if d.get("look") == "subsecond" else "inferred_type"
             with contextlib.suppress(Exception):
                 with self._reader() as ro:
                     ro.set_progress_handler(lambda: 1 if self._closing else 0, 100_000)
                     try:
-                        inferred = self._infer_derived_type(d, ro)
+                        if field == "subsecond":
+                            answer = self._derived_subsecond(d, ro)
+                        else:
+                            answer = self._infer_derived_type(d, ro)
                     finally:
                         ro.set_progress_handler(None, 0)
-                if not inferred:
+                if answer is None:
                     continue
                 with self.lock:
                     if self._closing:
@@ -3618,15 +4065,134 @@ class Store:
                     # and this one was read off the old.
                     with self.db:
                         self.db.execute(
-                            "UPDATE derived_columns SET inferred_type=? WHERE id=? AND op_id=?"
-                            " AND inferred_type IS NULL AND status IN ('ready', 'partial')",
-                            (inferred, d["id"], d["op_id"]))
+                            f"UPDATE derived_columns SET {field}=? WHERE id=? AND op_id=?"
+                            f" AND {field} IS NULL AND status IN ('ready', 'partial')",
+                            (answer, d["id"], d["op_id"]))
             time.sleep(0.02)  # same anti-starvation yield build_fts uses
 
     def wait_for_derived_types(self, timeout: float | None = None) -> None:
         """Blocks until the open-time typing pass finishes (or `timeout`
         elapses). Used by tests."""
         t = self._derived_typer
+        if t:
+            t.join(timeout)
+
+    # case_upgrades: this case's imported tables have been typed by the
+    # number rule as it is now (infer_type with NO_VALUE, _type_past_sample).
+    # A new name, if the rule changes again, runs the pass again.
+    NUMBER_TYPING_UPGRADE = "number_typing_2"
+    # The readers whose columns are typed by inference, so a text column of
+    # theirs may be one the old rule got wrong. The others (bodyfile,
+    # secure, plaso, utmp, text) declare every column's type, and a table
+    # a plugin or the SQL pane made ("rows") may have declared some, with
+    # nothing recorded to say which.
+    NUMBER_RETYPE_KINDS = ("csv", "json", "sqlite", "xlsx", "iis", "kv")
+
+    def _retype_number_columns(self) -> None:
+        """Type the number columns of the tables imported before the current
+        rule, once per case, on a thread of its own.
+
+        An import before it typed a byte count text when one sampled cell
+        was "-" or "N/A", or when the first 500 rows had nothing in it, and
+        the column sorted 10 before 9. The fix is at import, and a case
+        full of tables already tagged can't be asked to import them again,
+        so each such column is looked at once more, by the same rule a new
+        import uses, and becomes a number column when that rule says so.
+        Only text -> number, and only a column typed by inference: not one
+        the analyst set in the import preview (the table's ingest record
+        names those), not a key=value log's TEXT_KEYS, and not one the old
+        rule would itself have called a number or a datetime (_said_text),
+        which is text only because something declared it. Nothing else
+        about the table changes; the values never do.
+
+        On a thread, as _type_unlooked_derived_columns is, and for the same
+        reason: this runs as the case opens. A table that fails to read is
+        left as it was, and the case is looked at again at its next open;
+        otherwise case_upgrades records NUMBER_TYPING_UPGRADE as done."""
+        with self.lock:
+            if self.db.execute("SELECT 1 FROM case_upgrades WHERE name=?",
+                               (self.NUMBER_TYPING_UPGRADE,)).fetchone():
+                return
+            rows = self.db.execute(
+                "SELECT id, COALESCE(nickname, name) AS name, table_name, columns, ingest FROM sources "
+                "WHERE origin IS NULL AND columns <> '[]' ORDER BY id").fetchall()
+        todo = [dict(r) for r in rows]
+        t = threading.Thread(target=self._retype_number_worker, args=(todo,),
+                             name="winnow-number-types", daemon=True)
+        self._number_typer = t
+        t.start()
+
+    def _retype_number_worker(self, todo: list[dict]) -> None:
+        failed = False
+        for src in todo:
+            if self._closing:
+                return
+            try:
+                names = self._numbers_typed_as_text(src)
+            except Exception:
+                failed = True   # a damaged table is that table's problem, not the case's
+                continue
+            if names:
+                with self.lock:
+                    if self._closing:
+                        return
+                    with self.db:
+                        row = self.db.execute("SELECT columns FROM sources WHERE id=?", (src["id"],)).fetchone()
+                        if row is None:
+                            continue   # dropped meanwhile
+                        cols = json.loads(row["columns"])
+                        for c in cols:
+                            if c["name"] in names and c.get("type") == "text":
+                                c["type"] = "number"
+                        self.db.execute("UPDATE sources SET columns=? WHERE id=?", (json.dumps(cols), src["id"]))
+                wlog.record("info", f"{src['name']}: {', '.join(sorted(names))} "
+                                    f"{'is a number column' if len(names) == 1 else 'are number columns'} "
+                                    "now, sorted by value")
+            time.sleep(0.02)  # same anti-starvation yield build_fts uses
+        if failed:
+            return
+        with self.lock:
+            if self._closing:
+                return
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO case_upgrades(name, done_at) VALUES (?, ?)",
+                                (self.NUMBER_TYPING_UPGRADE, time.strftime("%Y-%m-%dT%H:%M:%S")))
+
+    def _numbers_typed_as_text(self, src: dict) -> set[str]:
+        """The names of the text columns of one imported table that the
+        current rule makes number columns (_retype_number_columns)."""
+        how = json.loads(src["ingest"]) if src.get("ingest") else {}
+        kind = how.get("kind")
+        if kind is not None and kind not in self.NUMBER_RETYPE_KINDS:
+            return set()
+        cols = json.loads(src["columns"])
+        given = how.get("column_types")
+        if isinstance(given, list):
+            chosen = {cols[i]["name"] for i in _given_types(given, len(cols))}
+        elif isinstance(given, dict):
+            chosen = set(given)
+        else:
+            chosen = set()
+        if kind == "kv":
+            chosen |= kvread.TEXT_KEYS
+        names = [c["name"] for c in cols if c.get("type") == "text" and c["name"] not in chosen]
+        if not names:
+            return set()
+        table = src["table_name"]
+        with self._reader() as ro:
+            sample = [list(r) for r in ro.execute(
+                f"SELECT {', '.join(q(n) for n in names)} FROM {q(table)} WHERE rid <= ? ORDER BY rid",
+                (SAMPLE_ROWS,))]
+        columns = [[r[j] for r in sample] for j in range(len(names))]
+        inferred = [infer_type(v) if _said_text(v) else "declared" for v in columns]
+        types = self._type_past_sample(table, names, inferred, sample,
+                                       fixed={j for j, t in enumerate(inferred) if t == "declared"})
+        return {n for n, t in zip(names, types) if t == "number"}
+
+    def wait_for_number_types(self, timeout: float | None = None) -> None:
+        """Blocks until the open-time number typing pass finishes (or
+        `timeout` elapses). Used by tests."""
+        t = self._number_typer
         if t:
             t.join(timeout)
 
@@ -3784,8 +4350,18 @@ class Store:
                     first = key not in self._fts_failures
                     self._fts_failures.add(key)
                 if first and not self._closing:
-                    wlog.record("warn", f"Search index for table {source_id} not built: {e} — "
-                                        "searches of it scan the table instead")
+                    if diskspace.is_disk_full(e):
+                        # An error, not a warning: the disk is full, and the
+                        # next thing the analyst saves will fail the same way.
+                        # The badge on Case ▾ is how they hear about it.
+                        where = diskspace.free_space(self.storage_places())
+                        wlog.record("error", f"Search index for table {source_id} not built: "
+                                             "out of disk space. " + (f"{where} " if where else "")
+                                             + "Searches of it scan the table instead until there is "
+                                             "room to build it.")
+                    else:
+                        wlog.record("warn", f"Search index for table {source_id} not built: {e} — "
+                                            "searches of it scan the table instead")
 
     def _is_fts_building(self, source_id: int) -> bool:
         with self._threads_lock:
@@ -3903,12 +4479,18 @@ class Store:
         first sort with no index sorts every row while the index builds
         beside it, for the writer lock: 5.6 s on that EvtxECmd table, 11 to
         14 s on a 4.3M-row MFTECmd one, against 0.8 s once it exists. On
-        the EvtxECmd table it costs 2.4 s of import."""
+        the EvtxECmd table it costs 2.4 s of import. A first datetime
+        column whose text is not in time order (US dates, month names)
+        gets none, since its sort is by time and no index serves that
+        (_text_sorts_by_time)."""
         src = self._source_lite(source_id)
         table = src["table_name"]
         wanted = [(col, "filter") for col in self._shape_index_columns(src)]
         when = next((c["name"] for c in self._base_cols(src) if c["type"] == "datetime"), None)
-        if when is not None:
+        # Not for a column whose text is not in time order (a US date): it
+        # sorts by time through an expression (_sort_keys), which no index
+        # serves, so the index would be import time spent for nothing.
+        if when is not None and self._text_sorts_by_time(src, when):
             wanted.append((when, "sort"))
         for col, purpose in wanted:
             col = self._table_spelling(table, col)
@@ -3918,6 +4500,13 @@ class Store:
                 with self.lock, self.db:
                     self.db.execute(f"CREATE INDEX IF NOT EXISTS {q(name)} ON {q(table)}({q(col)}{collate})")
             except sqlite3.Error as e:
+                if diskspace.is_disk_full(e):
+                    # Every other index here would fail the same way, and
+                    # the rows are in: one line that says why, and stop.
+                    wlog.record("error", f"{src['name']}: imported, but out of disk space for its "
+                                         f"indexes, so filters and sorts on it scan the table. "
+                                         f"{diskspace.free_space(self.storage_places())}")
+                    return
                 does = "filters on it scan" if purpose == "filter" else "a first sort by it sorts"
                 wlog.record("warn", f"{src['name']}: no index on {col} ({e}) — {does} the table")
 
@@ -4529,6 +5118,11 @@ class Store:
         t = self._derived_typer
         if t and t is not threading.current_thread() and t.is_alive():
             t.join(15)
+        # The number typing pass the same way: it stops between tables, and
+        # a write re-checks `_closing` under the lock.
+        t = self._number_typer
+        if t and t is not threading.current_thread() and t.is_alive():
+            t.join(15)
         # Same for view builds running in the background: a worker queued
         # on self.lock at this point would otherwise take it after the
         # close below and run its INSERT on a closed connection. `closing`
@@ -5030,6 +5624,7 @@ class Store:
             with self.lock, self.db:
                 self.db.execute("PRAGMA synchronous=NORMAL")
 
+    @reads_gzipped
     def ingest_csv(
         self,
         path: str,
@@ -5037,7 +5632,7 @@ class Store:
         delimiter: str | None = None,
         build_fts: bool = True,
         has_header: bool = True,
-        column_types: list[str] | None = None,
+        column_types: list[str | None] | None = None,
         progress=None,
         cancel=None,
     ) -> dict:
@@ -5062,14 +5657,19 @@ class Store:
         succeeded before it.
         """
         name = name or os.path.basename(path)
+        check_delimiter(delimiter)
         size = os.path.getsize(path)
         file_hash = self._quick_hash(path)
 
         # 1 MB read buffer: the default 8 KB means a 20 GB file is ~2.5M
-        # read() syscalls before the csv layer even sees a byte.
+        # read() syscalls before the csv layer even sees a byte. A
+        # delimiter of more than one character splits lines as written
+        # (_LiteralRows), and a line there ends at \n alone, as raw text's
+        # does; csv wants newline="" and finds its own line ends.
+        literal = delimiter is not None and len(delimiter) > 1
         encoding = sniff_text_encoding(path)
         fh = open(path, "r", encoding=encoding, errors=TEXT_DECODE_ERRORS,
-                  newline="", buffering=1 << 20)
+                  newline="\n" if literal else "", buffering=1 << 20)
         head = fh.read(SNIFF_HEAD_CHARS)
         fh.seek(0)
         fallback0 = _cp1252_fallback_count()   # after the seek: the head is read twice
@@ -5078,7 +5678,7 @@ class Store:
             # override and may carry no extension at all, and the
             # extension is the whole point here.
             delimiter = self._sniff(head, path)
-        reader, rows = _csv_rows(fh, delimiter)
+        reader, rows = _delimited_rows(fh, delimiter)
 
         # Everything up to the row loop's own try/finally closes the file
         # on the way out too — a failure here used to leak the handle.
@@ -5092,6 +5692,7 @@ class Store:
                 ncols = len(first_row)
                 cols = sanitize_columns([None] * ncols)
                 leftover_row = first_row  # not a header — it's the first data row
+            _fit_rows(reader, ncols)
 
             with self.lock, self.db:
                 cur = self.db.execute(
@@ -5195,12 +5796,18 @@ class Store:
                     with contextlib.suppress(Exception):
                         total = self._commit_ingest_batch(insert, batch, source_id, total)
                         batch.clear()
-                line = getattr(reader, "line_num", 0)
-                where = f"Line {line:,}: " if line else ""
-                kept = (f" — import stopped there; the {total:,} rows before it were kept"
-                        if total else "")
-                error = ValueError(f"{where}{e}{kept}")
-                error.__cause__ = e
+                # A full disk is not the line's fault: the reader is up to
+                # a batch past the commit that failed. Said as what it is
+                # (diskspace.stopped_error); _settle_failed_ingest then
+                # removes what committed.
+                error = diskspace.stopped_error(e, total)
+                if error is None:
+                    line = getattr(reader, "line_num", 0)
+                    where = f"Line {line:,}: " if line else ""
+                    kept = (f" — import stopped there; the {total:,} rows before it were kept"
+                            if total else "")
+                    error = ValueError(f"{where}{e}{kept}")
+                    error.__cause__ = e
             finally:
                 fh.close()
 
@@ -5210,19 +5817,15 @@ class Store:
         # partial import is still typed/browsable rather than left with the
         # placeholder columns=[] forever.
         types = [infer_type([r[i] for r in sample]) for i in range(ncols)] if sample else ["text"] * ncols
-        if column_types:
-            types = [(column_types[i] if i < len(column_types) and column_types[i] in ("text", "number", "datetime") else t)
-                     for i, t in enumerate(types)]
+        given = _given_types(column_types, ncols)
+        types = self._type_past_sample(table, cols, types, sample, fixed=given)
+        types = [given.get(i, t) for i, t in enumerate(types)]
         colmeta = [{"name": c, "type": t} for c, t in zip(cols, types)]
         decoded = _encoding_report(encoding, _cp1252_fallback_count() - fallback0)
         self._finish_source_columns(source_id, colmeta, decoded, name)
 
         if error is not None:
-            if total == 0:
-                # Nothing ever committed: a zero-row source in the table
-                # list is pure noise that looks like a real (empty) import.
-                self.drop_source(source_id)
-            raise error
+            raise self._settle_failed_ingest(source_id, total, error)
 
         if total:
             self._build_import_indexes(source_id)
@@ -5243,6 +5846,7 @@ class Store:
         rec["encoding"], rec["cp1252_bytes"] = decoded["encoding"], decoded["cp1252_bytes"]
         return rec
 
+    @reads_gzipped
     def ingest_text(self, path: str, name: str | None = None, build_fts: bool = True,
                     progress=None, cancel=None) -> dict:
         r"""Import a file as raw text: one row per physical line, the whole
@@ -5327,9 +5931,11 @@ class Store:
                     with contextlib.suppress(Exception):
                         total = self._commit_ingest_batch(insert, batch, source_id, total)
                         batch.clear()
-                kept = f" — import stopped there; the {total:,} lines before it were kept" if total else ""
-                error = ValueError(f"Line {total + 1:,}: {e}{kept}")
-                error.__cause__ = e
+                error = diskspace.stopped_error(e, total, "lines")   # as ingest_csv
+                if error is None:
+                    kept = f" — import stopped there; the {total:,} lines before it were kept" if total else ""
+                    error = ValueError(f"Line {total + 1:,}: {e}{kept}")
+                    error.__cause__ = e
             finally:
                 fh.close()
 
@@ -5337,9 +5943,7 @@ class Store:
         decoded = _encoding_report(encoding, _cp1252_fallback_count() - fallback0)
         self._finish_source_columns(source_id, colmeta, decoded, name)
         if error is not None:
-            if total == 0:
-                self.drop_source(source_id)
-            raise error
+            raise self._settle_failed_ingest(source_id, total, error)
         if total:
             self._build_import_indexes(source_id)
         if build_fts and total:
@@ -5369,6 +5973,7 @@ class Store:
         return {"delimiter": None, "columns": [TEXT_COLUMN],
                 "sample_rows": [[ln] for ln in lines], "inferred_types": ["text"]}
 
+    @reads_gzipped
     def ingest_iis(self, path: str, name: str | None = None, build_fts: bool = True,
                    progress=None, cancel=None, log_format: str | None = None,
                    column_types: dict[str, str] | None = None) -> dict:
@@ -5397,6 +6002,7 @@ class Store:
         rec["log_format"] = fmt
         return rec
 
+    @reads_gzipped
     def ingest_kv(self, path: str, name: str | None = None, build_fts: bool = True,
                   progress=None, cancel=None, column_types: dict[str, str] | None = None) -> dict:
         """Import a key=value log — FortiGate's and the other Fortinet
@@ -5419,8 +6025,86 @@ class Store:
             ingest=_ingest_record("kv", column_types=column_types or None),
             column_types=column_types, build_fts=build_fts, progress=progress, cancel=cancel)
 
+    @reads_gzipped
+    def ingest_bodyfile(self, path: str, name: str | None = None, build_fts: bool = True,
+                        progress=None, cancel=None) -> dict:
+        """Import a body file (TSK's fls -m, UAC's bodyfile.txt, MFTECmd
+        --body) as one table, a row per line; bodyread.py has the format,
+        the column order and how the times are read. Nothing about the
+        file is checked first: a file recognized as one and a file the
+        analyst chose to read this way import alike, and a file with no
+        body file line in it at all is refused.
+
+        The columns are fixed, so there are no column types to pass: the
+        two passes of _ingest_planned_lines only decide whether the
+        Unparsed line column is needed. How many lines went there is
+        `unparsed_lines` in the result (the jobs toast) and in the log."""
+        name = name or os.path.basename(path)
+        rec = self._ingest_planned_lines(
+            path, name, bodyread.plan, bodyread.rows,
+            nothing=f"{name} has no body file lines in it (MD5|name|inode|mode|UID|GID|size|atime|mtime|ctime|crtime)",
+            ingest=_ingest_record("bodyfile"),
+            column_types=None, build_fts=build_fts, progress=progress, cancel=cancel)
+        if rec["unparsed_lines"]:
+            n = rec["unparsed_lines"]
+            wlog.record("warn", f"{name}: {n:,} line{'s were' if n != 1 else ' was'} not a body file line "
+                                f"(MD5|name|inode|mode|UID|GID|size|atime|mtime|ctime|crtime) and "
+                                f"{'were' if n != 1 else 'was'} kept whole in the {bodyread.UNPARSED} column")
+        return rec
+
+    @reads_gzipped
+    def ingest_secure(self, path: str, name: str | None = None, build_fts: bool = True,
+                      progress=None, cancel=None, year: int | None = None) -> dict:
+        """Import a Linux authentication log (/var/log/secure, auth.log) as
+        one table, a row per line under secureread.COLUMNS; secureread.py
+        has the format, the events read out of each message and how a
+        year-less stamp gets its year. Like ingest_bodyfile, nothing is
+        checked first, and a file with no syslog line in it is refused.
+
+        `year` is the year of the file's first traditional stamp, when the
+        analyst gave it; otherwise it is worked out from the file's
+        modified time. Either way the year used is what the ingest record
+        keeps, so a session re-import dates the lines the same way later,
+        whatever the file's modified time is by then. The result carries
+        it as `syslog_year`, and `year_from` says where it came from
+        ("set", "modified", or None for a file whose stamps all carry
+        one); the log says it too, since it is an inference."""
+        name = name or os.path.basename(path)
+        if year is not None and not 1970 <= int(year) <= 2100:
+            raise ValueError("The year of the first line must be between 1970 and 2100")
+        try:
+            modified = os.path.getmtime(path)
+        except OSError:
+            modified = None
+        planned: dict = {}
+
+        def plan_of(lines):
+            planned.update(secureread.plan(lines, year=year, modified=modified))
+            return planned
+
+        rec = self._ingest_planned_lines(
+            path, name, plan_of, secureread.rows,
+            nothing=f"{name} has no syslog lines in it (Mmm dd hh:mm:ss host process[pid]: message)",
+            ingest=lambda plan: _ingest_record("secure", year=plan["first_year"]),
+            column_types=None, build_fts=build_fts, progress=progress, cancel=cancel)
+        rec["syslog_year"] = planned.get("first_year")
+        rec["year_from"] = planned.get("year_from")
+        if rec["year_from"] == "modified":
+            when = (time.strftime("%Y-%m-%d", time.gmtime(modified)) if modified is not None
+                    else "unknown, so today's date was used")
+            wlog.record("info", f"{name}: its timestamps carry no year, so the first line was dated "
+                                f"{rec['syslog_year']} from the file's modified date ({when}), going up "
+                                "a year at each Dec → Jan. If that is wrong, import it again with the "
+                                "year set; Timestamp (as logged) keeps every stamp as written.")
+        if rec["unparsed_lines"]:
+            n = rec["unparsed_lines"]
+            wlog.record("warn", f"{name}: {n:,} line{'s were' if n != 1 else ' was'} not a syslog line "
+                                f"(Mmm dd hh:mm:ss host process[pid]: message) and "
+                                f"{'were' if n != 1 else 'was'} kept whole in the Message column")
+        return rec
+
     def _ingest_planned_lines(self, path: str, name: str, plan_of, rows_of, *, nothing: str,
-                              ingest: str, column_types: dict[str, str] | None,
+                              ingest, column_types: dict[str, str] | None,
                               build_fts: bool, progress, cancel) -> dict:
         """The two-pass import of a line-shaped log whose columns aren't
         known until the whole file has been read (an IIS W3C log's #Fields:
@@ -5442,7 +6126,11 @@ class Store:
         `column_types` ({column: type}) is applied by name, not position as
         ingest_csv's list is: the preview reads the start of the file, and
         a line further in can add columns ahead of ones it saw. A column
-        it does not name keeps the inferred type."""
+        it does not name keeps the inferred type.
+
+        `ingest` is the record of how the table was read, or a function
+        of the plan that returns it, for a reader whose options are only
+        settled by pass one (secure: the year it worked out)."""
         size = os.path.getsize(path)
         file_hash = self._quick_hash(path)
         encoding = sniff_text_encoding(path)
@@ -5471,6 +6159,8 @@ class Store:
 
         cols = sanitize_columns(plan["columns"])
         ncols = len(cols)
+        if callable(ingest):
+            ingest = ingest(plan)
         source_id, table = self._create_source_shell(name, cols, path=path, file_hash=file_hash, ingest=ingest)
         insert = f"INSERT INTO {q(table)} ({','.join(q(c) for c in cols)}) VALUES ({','.join('?' * ncols)})"
 
@@ -5511,16 +6201,20 @@ class Store:
                     with contextlib.suppress(Exception):
                         total = self._commit_ingest_batch(insert, batch, source_id, total)
                         batch.clear()
-                kept = f" — import stopped there; the {total:,} rows before it were kept" if total else ""
-                error = ValueError(f"Row {total + 1:,}: {e}{kept}")
-                error.__cause__ = e
+                error = diskspace.stopped_error(e, total)   # as ingest_csv
+                if error is None:
+                    kept = f" — import stopped there; the {total:,} rows before it were kept" if total else ""
+                    error = ValueError(f"Row {total + 1:,}: {e}{kept}")
+                    error.__cause__ = e
             finally:
                 fh.close()
 
         types = [t or (infer_type([r[i] for r in sample]) if sample else "text")
                  for i, t in enumerate(plan["types"])]
-        if column_types:
-            types = [column_types.get(c, t) for c, t in zip(cols, types)]
+        given = {i: column_types[c] for i, c in enumerate(cols) if c in (column_types or {})}
+        types = self._type_past_sample(table, cols, types, sample,
+                                       fixed={i for i, t in enumerate(plan["types"]) if t} | set(given))
+        types = [given.get(i, t) for i, t in enumerate(types)]
         colmeta = [{"name": c, "type": t} for c, t in zip(cols, types)]
         decoded = _encoding_report(encoding, _cp1252_fallback_count() - fallback0)
         self._finish_source_columns(source_id, colmeta, decoded, name)
@@ -5529,9 +6223,7 @@ class Store:
                                 "server leaves in its log when it stops without closing it (a crash or "
                                 "power loss). The text either side of each run was imported.")
         if error is not None:
-            if total == 0:
-                self.drop_source(source_id)
-            raise error
+            raise self._settle_failed_ingest(source_id, total, error)
         if total:
             self._build_import_indexes(source_id)
         if build_fts and total:
@@ -5541,6 +6233,7 @@ class Store:
         rec["elapsed_sec"] = round(elapsed, 2)
         rec["rows_per_sec"] = int(total / elapsed) if elapsed > 0 else 0
         rec["ragged_rows"] = stats.get("ragged", 0)
+        rec["unparsed_lines"] = stats.get("unparsed", 0)
         rec["suspect_quote_rows"] = 0
         rec["encoding"], rec["cp1252_bytes"] = decoded["encoding"], decoded["cp1252_bytes"]
         return rec
@@ -5587,6 +6280,118 @@ class Store:
                  for i, t in enumerate(plan["types"])]
         return {"delimiter": None, "columns": sanitize_columns(plan["columns"]),
                 "sample_rows": sample, "inferred_types": types, "complete": complete}
+
+    @staticmethod
+    def preview_bodyfile_text(text: str, complete: bool = True, max_rows: int = 50) -> dict:
+        """The first rows of a body file as ingest_bodyfile would make them,
+        in preview_csv_text's shape. Unparsed line appears only when the
+        sample has a line that needs it. `complete` as preview_iis_text's."""
+        if not text:
+            raise ValueError("File is empty")
+        physical = text.split("\n")
+        if not complete and len(physical) > 1:
+            physical.pop()
+        lines = list(iisread.logical_lines(physical, {}))
+        plan = bodyread.plan(lines)
+        if not plan["columns"]:
+            raise ValueError("No body file lines (MD5|name|inode|mode|UID|GID|size|atime|mtime|ctime|crtime) "
+                             "in the start of this file")
+        stats: dict = {}
+        sample = list(itertools.islice(bodyread.rows(lines, plan, stats), max_rows))
+        return {"delimiter": None, "columns": sanitize_columns(plan["columns"]),
+                "sample_rows": sample, "inferred_types": list(plan["types"]),
+                "unparsed_lines": plan["unparsed"], "complete": complete}
+
+    @staticmethod
+    def preview_secure_text(text: str, complete: bool = True, max_rows: int = 50, *,
+                            year: int | None = None, modified: float | None = None) -> dict:
+        """The first rows of a secure log as ingest_secure would make them,
+        in preview_csv_text's shape. `complete` as preview_iis_text's. The
+        year is the analyst's when given; otherwise it is worked out from
+        `modified` as the import would, but from the sample alone, so for a
+        file longer than the sample it is a guess the import may improve
+        on (the import window says so)."""
+        if not text:
+            raise ValueError("File is empty")
+        physical = text.split("\n")
+        if not complete and len(physical) > 1:
+            physical.pop()
+        lines = list(iisread.logical_lines(physical, {}))
+        plan = secureread.plan(lines, year=year, modified=modified)
+        if not plan["columns"]:
+            raise ValueError("No syslog lines (Mmm dd hh:mm:ss host process[pid]: message) "
+                             "in the start of this file")
+        stats: dict = {}
+        sample = list(itertools.islice(secureread.rows(lines, plan, stats), max_rows))
+        return {"delimiter": None, "columns": sanitize_columns(plan["columns"]),
+                "sample_rows": sample, "inferred_types": list(plan["types"]),
+                "unparsed_lines": plan["unparsed"], "complete": complete,
+                "syslog_year": plan["first_year"], "year_from": plan["year_from"],
+                "modified": modified}
+
+    # How far past its first SAMPLE_ROWS rows an import looks for a column
+    # that had nothing in them: this many runs of this many rows, spread
+    # evenly over the rest of the table, the last ending at its last row.
+    TYPE_PROBES = 32
+    TYPE_PROBE_ROWS = 256
+
+    def _type_past_sample(self, table: str, cols: list[str], types: list[str],
+                          sample: list[list[str]], fixed: Iterable[int] = ()) -> list[str]:
+        """`types`, with each column the sample had nothing in (no cell
+        with a value, _has_value) made a number column when the rows
+        further in say it is one.
+
+        A column can be empty for the whole of the first SAMPLE_ROWS rows
+        and full of numbers after them: a FortiGate log whose traffic lines
+        (sentbyte, rcvdbyte) come after a few thousand event lines, an IIS
+        log whose second #Fields: line adds sc-bytes, a JSON key the first
+        records don't carry. infer_type calls such a column text, and its
+        byte counts sorted 10 before 9. So it is typed from rows spread
+        over the whole table instead: TYPE_PROBES runs of TYPE_PROBE_ROWS
+        rows, each an O(log n) rid range (rids run 1..row_count on every
+        ingest path), about 8,000 rows whatever the table's size, so this
+        costs milliseconds where a scan of a big table's column would cost
+        a pass over the case file. A column that is still empty there stays
+        text.
+
+        Only ever to number. A datetime found this way stays text, because
+        the first datetime column is the one the Timeline, the histogram
+        and the import's sort index read a table by, and a column first
+        filled in 10,000 rows down taking that over from the Timestamp
+        column would be a different change from this one. `fixed` are the
+        indexes of columns whose type was given rather than inferred (a
+        reader's declared type, the analyst's choice in the import
+        preview); they are never looked at."""
+        fixed = set(fixed)
+        empty = [i for i in range(len(cols))
+                 if i not in fixed and types[i] == "text"
+                 and not any(i < len(r) and _has_value(r[i]) for r in sample)]
+        if not empty or len(sample) < SAMPLE_ROWS:
+            return types   # nothing to look for, or the sample was the whole table
+        with self._reader() as ro:
+            last = ro.execute(f"SELECT MAX(rid) FROM {q(table)}").fetchone()[0] or 0
+            span = last - SAMPLE_ROWS
+            if span <= 0:
+                return types
+            if span <= self.TYPE_PROBES * self.TYPE_PROBE_ROWS:
+                runs = [(SAMPLE_ROWS + 1, last)]
+            else:
+                step = (span - self.TYPE_PROBE_ROWS) / (self.TYPE_PROBES - 1)
+                runs = [(start, start + self.TYPE_PROBE_ROWS - 1)
+                        for start in (SAMPLE_ROWS + 1 + round(k * step) for k in range(self.TYPE_PROBES))]
+            sql = (f"SELECT {', '.join(q(cols[i]) for i in empty)} FROM {q(table)} "
+                   "WHERE rid BETWEEN ? AND ?")
+            seen: list[list[str]] = [[] for _ in empty]
+            for lo, hi in runs:
+                for row in ro.execute(sql, (lo, hi)):
+                    for j, v in enumerate(row):
+                        if _has_value(v):
+                            seen[j].append(v)
+        out = list(types)
+        for i, values in zip(empty, seen):
+            if values and infer_type(values) == "number":
+                out[i] = "number"
+        return out
 
     def _finish_source_columns(self, source_id: int, colmeta: list[dict], decoded: dict,
                                name: str) -> None:
@@ -5648,9 +6453,12 @@ class Store:
         `name` is the file's name, and it has to be passed: the preview and
         the ingest must reach the same delimiter or the analyst agrees to
         one table and gets another."""
+        check_delimiter(delimiter)
         if delimiter is None:
             delimiter = self._sniff(text[:SNIFF_HEAD_CHARS], name)
-        _, rows = _csv_rows(io.StringIO(text), delimiter)
+        # StringIO's lines end at \n alone, which is what _LiteralRows
+        # wants; csv finds its own line ends either way.
+        reader, rows = _delimited_rows(io.StringIO(text), delimiter)
         first_row = _first_nonblank_row(rows)
         if has_header:
             cols = sanitize_columns(first_row)
@@ -5660,6 +6468,7 @@ class Store:
             ncols = len(first_row)
             cols = sanitize_columns([None] * ncols)
             leftover_row = first_row
+        _fit_rows(reader, ncols)
 
         sample: list[list[str]] = []
         for row in itertools.chain([leftover_row] if leftover_row is not None else [], rows):
@@ -5673,6 +6482,14 @@ class Store:
         return {"delimiter": delimiter, "columns": cols, "sample_rows": sample, "inferred_types": types}
 
     def preview_sqlite_tables(self, path: str) -> dict:
+        """_preview_sqlite_tables, from a decompressed copy when the file
+        is gzipped (History.db.gz): sqlite3 opens files, not streams. The
+        import decompresses again — two passes over a .gz rather than a
+        copy kept behind the analyst's back until something cleans it up."""
+        with gzipped.decompressed(path) as real:
+            return self._preview_sqlite_tables(real)
+
+    def _preview_sqlite_tables(self, path: str) -> dict:
         """Read-only look at every table in an uploaded/pointed-to SQLite
         file — Chromium's History/Cookies/Web Data/... or any other
         .db/.sqlite — for the import UI's table picker: names, row counts,
@@ -5728,6 +6545,7 @@ class Store:
             ro.close()
             cleanup()
 
+    @reads_gzipped
     def ingest_sqlite_table(
         self,
         path: str,
@@ -5785,12 +6603,19 @@ class Store:
             placeholders = ",".join("?" * ncols)
             insert = f"INSERT INTO {q(dest_table)} ({','.join(q(c) for c in cols)}) VALUES ({placeholders})"
 
+            # How much of a second each converted column carries, as a
+            # derived timestamp column records it (_derived_subsecond), so
+            # the default display shows it rather than cutting it off.
+            subsecond = {i: 0 for i in ts_idx}
+
             def to_text(i, v):
                 if v is None:
                     return ""
                 if i in ts_idx:
                     iso = _webkit_to_iso(v)
                     if iso:
+                        if subsecond[i] < 6:
+                            subsecond[i] = max(subsecond[i], _subsecond_digits(iso))
                         return iso
                 if isinstance(v, (bytes, bytearray)):
                     return f"<{len(v)} bytes>"
@@ -5836,17 +6661,16 @@ class Store:
             cleanup()
 
         types = [infer_type([r[i] for r in sample]) for i in range(ncols)] if sample else ["text"] * ncols
+        types = self._type_past_sample(dest_table, cols, types, sample)
         colmeta = [{"name": c, "type": t} for c, t in zip(cols, types)]
+        for i, digits in subsecond.items():
+            if digits and colmeta[i]["type"] == "datetime":
+                colmeta[i]["subsecond"] = digits
         with self.lock, self.db:
             self.db.execute("UPDATE sources SET columns=? WHERE id=?", (json.dumps(colmeta), source_id))
 
         if error is not None:
-            # Rows that committed before the failure stay, with an accurate
-            # row_count (ingest_csv's partial-import contract). None did:
-            # an empty table would look exactly like a real empty import.
-            if not total:
-                self.drop_source(source_id)
-            raise error
+            raise self._settle_failed_ingest(source_id, total, error)
 
         if total:
             self._build_import_indexes(source_id)
@@ -5863,6 +6687,7 @@ class Store:
                                 f"{'s' if undecodable[0] != 1 else ''} not valid UTF-8 — imported with \ufffd")
         return rec
 
+    @reads_gzipped
     def ingest_plaso(
         self,
         path: str,
@@ -5938,9 +6763,7 @@ class Store:
             self.db.execute("UPDATE sources SET columns=? WHERE id=?", (json.dumps(colmeta), source_id))
 
         if error is not None:
-            if total == 0:
-                self.drop_source(source_id)   # same no-husk rule as ingest_csv
-            raise error
+            raise self._settle_failed_ingest(source_id, total, error)
 
         if total:
             self._build_import_indexes(source_id)
@@ -5953,6 +6776,7 @@ class Store:
         rec["rows_per_sec"] = int(total / elapsed) if elapsed > 0 else 0
         return rec
 
+    @reads_gzipped
     def ingest_utmp(
         self,
         path: str,
@@ -6028,9 +6852,7 @@ class Store:
                             (json.dumps(colmeta), json.dumps(meta), source_id))
 
         if error is not None:
-            if total == 0:
-                self.drop_source(source_id)
-            raise error
+            raise self._settle_failed_ingest(source_id, total, error)
         if torn:
             wlog.record("warn", f"{name}: the last {torn:,} byte{'s' if torn != 1 else ''} are not a whole "
                                 f"{lay.size}-byte login record (a write cut short) — left out")
@@ -6051,13 +6873,24 @@ class Store:
     @staticmethod
     def preview_utmp_file(path: str, max_rows: int = 50) -> dict:
         """The first records of a login-records file as ingest_utmp will
-        make them — read from the file's head, never the whole file."""
-        size = os.path.getsize(path)
-        with open(path, "rb") as fh:
-            head = fh.read(max(utmpread.SNIFF_BYTES, max_rows * utmpread.LAYOUTS[1].size))
-        return utmpread.preview(head, size, os.path.basename(path), max_rows=max_rows)
+        make them — read from the file's head, never the whole file. From
+        INSIDE a gzipped one (wtmp.gz): the records are what the layout is
+        read off, and the record count comes from gzip's own trailer
+        rather than the compressed size."""
+        want = max(utmpread.SNIFF_BYTES, max_rows * utmpread.LAYOUTS[1].size)
+        head, ended = gzipped.head_and_end(path, want)
+        size = len(head) if ended else (gzipped.uncompressed_size(path) or os.path.getsize(path))
+        return utmpread.preview(head, size, os.path.basename(gzipped.routing_name(path)), max_rows=max_rows)
 
     def preview_xlsx_sheets(self, path: str) -> dict:
+        """_preview_xlsx_sheets, from a decompressed copy when the file is
+        gzipped (book.xlsx.gz): a workbook is a zip, whose central
+        directory sits at the END of the file, so openpyxl needs the real
+        file — the same reason the upload preview spools the whole thing."""
+        with gzipped.decompressed(path) as real:
+            return self._preview_xlsx_sheets(real)
+
+    def _preview_xlsx_sheets(self, path: str) -> dict:
         """Read-only look at every data sheet in an Excel workbook, in the
         exact shape preview_sqlite_tables returns ({"tables": [...]}) so
         the import UI's picker renders both from one code path — a sheet
@@ -6074,6 +6907,7 @@ class Store:
             "likely_timestamp_columns": [],
         } for sh in sheets]}
 
+    @reads_gzipped
     def ingest_xlsx_sheet(
         self,
         path: str,
@@ -6191,14 +7025,13 @@ class Store:
             rows_iter.close()
 
         types = [infer_type([r[i] for r in sample]) for i in range(ncols)] if sample else ["text"] * ncols
+        types = self._type_past_sample(dest_table, cols, types, sample)
         colmeta = [{"name": c, "type": t} for c, t in zip(cols, types)]
         with self.lock, self.db:
             self.db.execute("UPDATE sources SET columns=? WHERE id=?", (json.dumps(colmeta), source_id))
 
         if error is not None:
-            if total == 0:
-                self.drop_source(source_id)   # same no-husk rule as ingest_csv
-            raise error
+            raise self._settle_failed_ingest(source_id, total, error)
 
         if total:
             self._build_import_indexes(source_id)
@@ -6221,6 +7054,15 @@ class Store:
         return 0  # "none"
 
     def preview_json_file(
+        self, path: str, flatten_mode: str = "none", flatten_depth: int = 0, max_rows: int = 50
+    ) -> dict:
+        """_preview_json_file, from a decompressed copy when the file is
+        gzipped (events.json.gz): the pass below reads the whole document,
+        and so does the import after it."""
+        with gzipped.decompressed(path) as real:
+            return self._preview_json_file(real, flatten_mode, flatten_depth, max_rows)
+
+    def _preview_json_file(
         self, path: str, flatten_mode: str = "none", flatten_depth: int = 0, max_rows: int = 50
     ) -> dict:
         """Read-only sample for the import preview UI — same shape as
@@ -6264,6 +7106,7 @@ class Store:
                                                      _cp1252_fallback_count() - fallback0).items()
                    if k != "meta"}}
 
+    @reads_gzipped
     def ingest_json(
         self,
         path: str,
@@ -6375,20 +7218,21 @@ class Store:
                     with contextlib.suppress(Exception):
                         total = self._commit_ingest_batch(insert, batch, source_id, total)
                         batch.clear()
-                kept = (f" — import stopped; the {total:,} records before the failure were kept"
-                        if total else "")
-                error = ValueError(f"{e}{kept}")
-                error.__cause__ = e
+                error = diskspace.stopped_error(e, total, "records")   # as ingest_csv
+                if error is None:
+                    kept = (f" — import stopped; the {total:,} records before the failure were kept"
+                            if total else "")
+                    error = ValueError(f"{e}{kept}")
+                    error.__cause__ = e
 
         types = [infer_type([r[i] for r in sample]) for i in range(ncols)] if sample else ["text"] * ncols
+        types = self._type_past_sample(table, cols, types, sample)
         colmeta = [{"name": c, "type": t} for c, t in zip(cols, types)]
         decoded = _encoding_report(sniff_text_encoding(path), _cp1252_fallback_count() - fallback0)
         self._finish_source_columns(source_id, colmeta, decoded, name)
 
         if error is not None:
-            if total == 0:
-                self.drop_source(source_id)   # same no-husk rule as ingest_csv
-            raise error
+            raise self._settle_failed_ingest(source_id, total, error)
 
         if total:
             self._build_import_indexes(source_id)
@@ -6505,18 +7349,22 @@ class Store:
                     total = self._commit_ingest_batch(insert, batch, source_id, total)
                     batch.clear()
             except Exception as e:
-                error = e
+                # The parser's own error stays the parser's; a full disk
+                # says so (diskspace.stopped_error).
+                error = diskspace.stopped_error(e, total) or e
 
         types = [infer_type([r[i] for r in sample]) for i in range(ncols)] if sample else ["text"] * ncols
-        if column_types:
-            types = [(column_types[i] if i < len(column_types) and column_types[i] in ("text", "number", "datetime") else t)
-                     for i, t in enumerate(types)]
+        given = _given_types(column_types, ncols)
+        types = self._type_past_sample(table, cols, types, sample, fixed=given)
+        types = [given.get(i, t) for i, t in enumerate(types)]
         colmeta = [{"name": c, "type": t} for c, t in zip(cols, types)]
         with self.lock, self.db:
             self.db.execute("UPDATE sources SET columns=? WHERE id=?", (json.dumps(colmeta), source_id))
 
         if error is not None:
-            raise error
+            # An empty one stays, as it always has here (ingest_rows never
+            # had the no-husk rule); a full disk still takes the table.
+            raise self._settle_failed_ingest(source_id, total, error, drop_empty=False)
 
         if total:
             self._build_import_indexes(source_id)
@@ -6561,7 +7409,9 @@ class Store:
         A file is excluded for exactly one of: its extension isn't
         recognized ("extension"; "IIS logs not selected" for a file named
         like an IIS log when `extensions` leaves out IIS_IMPORT_TYPE, and
-        "wtmp/btmp/utmp not selected" likewise for UTMP_IMPORT_TYPE),
+        "wtmp/btmp/utmp not selected" likewise for UTMP_IMPORT_TYPE,
+        "body files not selected" for BODYFILE_IMPORT_TYPE and "secure logs
+        not selected" for SECURE_IMPORT_TYPE),
         include_patterns is non-empty and nothing
         in it matched ("no include pattern matched"), a pattern in
         exclude_patterns matched ("excluded by pattern: <pattern>"), it
@@ -6600,13 +7450,18 @@ class Store:
         iis_logs = extensions is None or IIS_IMPORT_TYPE in (e.lower() for e in extensions)
         # Linux login records (wtmp, btmp, utmp): by name too, the same way.
         utmp_logs = extensions is None or UTMP_IMPORT_TYPE in (e.lower() for e in extensions)
+        # Body files named as one (bodyfile, bodyfile.txt, *.body): the same.
+        body_files = extensions is None or BODYFILE_IMPORT_TYPE in (e.lower() for e in extensions)
+        # Secure logs and auth.logs named as one: the same.
+        secure_logs = extensions is None or SECURE_IMPORT_TYPE in (e.lower() for e in extensions)
         # None means "the defaults"; an empty list means exactly that — the
         # analyst turned every chip off. `or` conflated the two, so a scan
         # with nothing selected matched the default set.
         exts = {
             (e if e.startswith(".") else "." + e).lower()
             for e in (DEFAULT_IMPORT_EXTENSIONS if extensions is None else extensions)
-            if e not in ("*", ".*") and e.lower() not in (IIS_IMPORT_TYPE, UTMP_IMPORT_TYPE)
+            if e not in ("*", ".*") and e.lower() not in (IIS_IMPORT_TYPE, UTMP_IMPORT_TYPE, BODYFILE_IMPORT_TYPE,
+                                                           SECURE_IMPORT_TYPE)
         }
         includes = [p for p in (include_patterns or []) if p.strip()]
         excludes = [p for p in (exclude_patterns or []) if p.strip()]
@@ -6646,16 +7501,28 @@ class Store:
                     excluded.append({"path": fpath, "rel_path": rel, "reason": "not a regular file"})
                     continue
                 entry = {"path": fpath, "rel_path": rel, "size_bytes": st.st_size}
-                ext = os.path.splitext(fname)[1].lower()
-                is_iis = iisread.log_format(fname) is not None
-                is_utmp = utmpread.log_kind(fname) is not None
-                by_filename_pattern = any(fnmatch.fnmatch(fname.lower(), p.lower()) for p in fname_pats)
+                # A gzipped single file is matched and read as the file
+                # INSIDE it (gzipped.routing_name): events.csv.gz is a
+                # .csv, auth.log.1.gz a secure log, hostd.0.gz a plugin's.
+                # A tarball (.tar.gz, .tgz) is many files and stays
+                # archive.py's — routing_name leaves its name alone, so it
+                # falls out at the extension gate as it always did.
+                inner = gzipped.routing_name(fname)
+                ext = os.path.splitext(inner)[1].lower()
+                is_iis = iisread.log_format(inner) is not None
+                is_utmp = utmpread.log_kind(inner) is not None
+                is_body = bodyread.name_says(inner)
+                is_secure = secureread.name_says(inner)
+                by_filename_pattern = any(fnmatch.fnmatch(inner.lower(), p.lower()) for p in fname_pats)
                 by_ext = ext in exts
                 unclaimed = (not by_ext and not by_filename_pattern and not (is_iis and iis_logs)
-                             and not (is_utmp and utmp_logs))
+                             and not (is_utmp and utmp_logs) and not (is_body and body_files)
+                             and not (is_secure and secure_logs))
                 if unclaimed and not other_text:
                     reason = ("IIS logs not selected" if is_iis
-                              else "wtmp/btmp/utmp not selected" if is_utmp else "extension")
+                              else "wtmp/btmp/utmp not selected" if is_utmp
+                              else "body files not selected" if is_body
+                              else "secure logs not selected" if is_secure else "extension")
                     excluded.append({**entry, "reason": reason})
                     continue
                 if includes and not any(self._import_pattern_matches(p, fname, rel) for p in includes):
@@ -6671,7 +7538,7 @@ class Store:
                 # A binary that got in as "other text" may be login records
                 # under another name (wtmp copied out as evidence.bin): its
                 # bytes are asked before it is turned away.
-                if unclaimed and not is_iis and not is_utmp and looks_binary(fpath):
+                if unclaimed and not is_iis and not is_utmp and not is_body and not is_secure and looks_binary(fpath):
                     if not looks_like_utmp(fpath):
                         excluded.append({**entry, "reason": "binary"})
                         continue
@@ -6688,6 +7555,8 @@ class Store:
                     kind = "iis"
                 elif is_utmp:
                     kind = "utmp"
+                elif is_body:
+                    kind = "bodyfile"
                 elif ext in (".json", ".jsonl", ".ndjson"):
                     kind = "json"
                 elif ext in PLASO_IMPORT_EXTENSIONS:
@@ -6696,14 +7565,22 @@ class Store:
                     kind = "csv"
                 elif by_ext or by_filename_pattern:
                     kind = "plugin"
+                elif is_secure:
+                    # Below a plugin's claim, unlike the names above: with
+                    # esxi_logs on, secure and auth.log stay its (secureread.py).
+                    kind = "secure"
                 else:
                     kind = "text"
                 # A key=value log has no name of its own, so the file's
                 # first line is read — only for a file going in as text, a
                 # .txt or a plugin's, never on the name gates' account. It
-                # wins over the plugin's claim, as an IIS name does.
-                if (kind in ("text", "plugin") or (kind == "csv" and ext == ".txt")) and looks_like_kv_log(fpath):
-                    kind = "kv"
+                # wins over the plugin's claim, as an IIS name does. A body
+                # file under another name is asked about the same way.
+                if kind in ("text", "plugin") or (kind == "csv" and ext == ".txt"):
+                    if looks_like_kv_log(fpath):
+                        kind = "kv"
+                    elif looks_like_bodyfile(fpath):
+                        kind = "bodyfile"
                 matched.append({
                     **entry,
                     "kind": kind,
@@ -6731,7 +7608,7 @@ class Store:
         sat behind with no progress, no way to tell "working" from
         "crashed", and a browser tab they couldn't use meanwhile.
 
-        `kind` is 'csv' | 'text' | 'json' | 'sqlite' | 'xlsx' | 'plaso' | 'iis' | 'kv' | 'utmp'. For 'sqlite',
+        `kind` is 'csv' | 'text' | 'json' | 'sqlite' | 'xlsx' | 'plaso' | 'iis' | 'kv' | 'utmp' | 'bodyfile' | 'secure'. For 'sqlite',
         options['tables'] is [{table, name?, timestamp_columns?}, ...] —
         one uploaded file, one job, N sources, so the file is spooled and
         read once rather than re-uploaded per table. `delete_after` removes
@@ -6751,6 +7628,16 @@ class Store:
         records for JSON, rows for SQLite). Cancellation is cooperative per
         BATCH; a cancelled ingest *drops* its partial source (see
         ingest_csv).
+
+        A **gzipped single file** (events.json.gz, auth.log.1.gz) is
+        decompressed into a private temp directory first and the reader
+        named by `kind` reads that copy, which is removed when the job
+        ends; the table records the .gz. `kind` is the inner file's —
+        callers route by the inner name (gzipped.routing_name,
+        server._ingest_kind_for_path). While the copy is being made the job
+        is `decompressing` and its units are the COMPRESSED bytes read, so
+        a multi-GB .gz has a progress bar before any row exists; the
+        reader's own progress takes over from the first batch.
 
         'derive' is the odd one out: no file at all (`path` is ''), it
         backfills one derived column's values from a column already in the
@@ -6773,7 +7660,8 @@ class Store:
         (add_derived_column, add_derived_columns, rederive_column) undo
         that definition on the refusal — a column whose only job was never
         started would otherwise be 'building' for good."""
-        if kind not in ("csv", "text", "json", "sqlite", "xlsx", "plaso", "iis", "kv", "utmp", "derive"):
+        if kind not in ("csv", "text", "json", "sqlite", "xlsx", "plaso", "iis", "kv", "utmp", "bodyfile",
+                        "secure", "derive"):
             raise ValueError(f"Unknown ingest kind: {kind}")
         try:
             size = os.path.getsize(path)
@@ -6789,6 +7677,14 @@ class Store:
                 "kind": kind,
                 "name": name or os.path.basename(path),
                 "path": path,
+                # What the readers actually read: `path`, or the
+                # decompressed copy the worker makes of a gzipped single
+                # file (winnow/gzipped.py). Never what a table records.
+                "read_path": path,
+                # True only while that copy is being made — no rows exist
+                # yet, so the jobs panel says "decompressing", not
+                # "importing" with a stalled row count.
+                "decompressing": False,
                 "status": "queued",
                 "rows_done": 0,
                 "units_done": 0,
@@ -6800,6 +7696,9 @@ class Store:
                 "source_ids": [],
                 "result": None,
                 "error": None,
+                # "disk_full" when the disk filling up is why it failed —
+                # the jobs panel's badge says so (jobs.js).
+                "error_kind": None,
                 "cancelled": False,
                 "started_at": time.time(),
                 "finished_at": None,
@@ -6832,6 +7731,18 @@ class Store:
         return "Derive" if job.get("kind") == "derive" else "Import"
 
     def _ingest_job_worker(self, job: dict) -> None:
+        # The tables this job has made so far. A multi-table job (SQLite,
+        # Excel) appends one per table, so a cancel or a failure part way
+        # still knows which ones finished — they stay (see below), and they
+        # are filed where the import was asked to put them.
+        results: list[dict] = []
+        # Holds a gzipped file's decompressed copy for the whole job (one
+        # copy, however many tables come out of it) and removes it on every
+        # way out, cancel and crash included.
+        with contextlib.ExitStack() as stack:
+            self._run_ingest_job(job, results, stack)
+
+    def _run_ingest_job(self, job: dict, results: list[dict], stack: contextlib.ExitStack) -> None:
         acquired = False
         try:
             self._ingest_sem.acquire()
@@ -6853,10 +7764,40 @@ class Store:
                     job["units_done"] = units
                     job["units_total"] = units_total
 
+            def inflating(done: int, total: int) -> None:
+                # The compressed bytes read so far: progress while nothing
+                # has been parsed yet, and the cancel point — a 30 GB .gz
+                # spends minutes here before the first row exists.
+                if job["cancelled"]:
+                    raise IngestCancelled("cancelled while decompressing")
+                with self._ingest_jobs_lock:
+                    job["units_done"] = done
+                    job["units_total"] = total
+
             opts = job["options"]
+            # A gzipped single file (events.json.gz) is read from a
+            # decompressed copy in a private temp directory, removed on the
+            # way out — every reader below wants a real file on disk (two
+            # passes over JSON, an encoding sniff that seeks, SQLite and
+            # workbooks, a plugin parser that takes a path). The table still
+            # records the .gz it came from: `recorded_path`, the mechanism
+            # an upload already uses for its spool. See winnow/gzipped.py.
+            if job["kind"] != "derive" and gzipped.is_gzip(job["path"]):
+                with self._ingest_jobs_lock:
+                    job["decompressing"] = True
+                read_path = stack.enter_context(gzipped.decompressed(
+                    job["path"], job["recorded_path"] or job["path"], on_chunk=inflating))
+                with self._ingest_jobs_lock:
+                    job["decompressing"] = False
+                    job["read_path"] = read_path
+                    # The spool is deleted when the job ends, so an upload
+                    # already records the name the browser sent; a file read
+                    # in place records itself rather than the copy.
+                    job["recorded_path"] = job["recorded_path"] or job["path"]
+            read_path = job["read_path"]
             if job["kind"] == "csv":
                 results = [self.ingest_csv(
-                    job["path"], name=job["name"],
+                    read_path, name=job["name"],
                     delimiter=opts.get("delimiter"), build_fts=opts.get("build_fts", True),
                     has_header=opts.get("has_header", True), column_types=opts.get("column_types"),
                     progress=progress, cancel=cancel,
@@ -6898,41 +7839,50 @@ class Store:
                 return
             elif job["kind"] == "text":
                 results = [self.ingest_text(
-                    job["path"], name=job["name"], build_fts=opts.get("build_fts", True),
+                    read_path, name=job["name"], build_fts=opts.get("build_fts", True),
                     progress=progress, cancel=cancel,
                 )]
             elif job["kind"] == "plaso":
                 results = [self.ingest_plaso(
-                    job["path"], name=job["name"],
+                    read_path, name=job["name"],
                     build_fts=opts.get("build_fts", True),
                     progress=progress, cancel=cancel,
                 )]
             elif job["kind"] == "iis":
                 results = [self.ingest_iis(
-                    job["path"], name=job["name"], build_fts=opts.get("build_fts", True),
+                    read_path, name=job["name"], build_fts=opts.get("build_fts", True),
                     progress=progress, cancel=cancel, log_format=opts.get("log_format"),
                     column_types=opts.get("column_types"),
                 )]
             elif job["kind"] == "utmp":
                 results = [self.ingest_utmp(
-                    job["path"], name=job["name"], build_fts=opts.get("build_fts", True),
+                    read_path, name=job["name"], build_fts=opts.get("build_fts", True),
                     progress=progress, cancel=cancel,
                 )]
             elif job["kind"] == "kv":
                 results = [self.ingest_kv(
-                    job["path"], name=job["name"], build_fts=opts.get("build_fts", True),
+                    read_path, name=job["name"], build_fts=opts.get("build_fts", True),
                     progress=progress, cancel=cancel, column_types=opts.get("column_types"),
+                )]
+            elif job["kind"] == "bodyfile":
+                results = [self.ingest_bodyfile(
+                    read_path, name=job["name"], build_fts=opts.get("build_fts", True),
+                    progress=progress, cancel=cancel,
+                )]
+            elif job["kind"] == "secure":
+                results = [self.ingest_secure(
+                    read_path, name=job["name"], build_fts=opts.get("build_fts", True),
+                    progress=progress, cancel=cancel, year=opts.get("year"),
                 )]
             elif job["kind"] == "json":
                 results = [self.ingest_json(
-                    job["path"], name=job["name"],
+                    read_path, name=job["name"],
                     flatten_mode=opts.get("flatten_mode", "none"),
                     flatten_depth=opts.get("flatten_depth", 0),
                     build_fts=opts.get("build_fts", True),
                     progress=progress, cancel=cancel,
                 )]
             else:  # sqlite/xlsx: one job, N tables (sheets) out of the one spooled file
-                results = []
                 for i, t in enumerate(opts.get("tables") or []):
                     if job["cancelled"]:
                         raise IngestCancelled("cancelled between tables")
@@ -6941,35 +7891,38 @@ class Store:
                         job["tables_done"] = i
                     if job["kind"] == "sqlite":
                         results.append(self.ingest_sqlite_table(
-                            job["path"], t["table"], name=t.get("name"),
+                            read_path, t["table"], name=t.get("name"),
                             build_fts=opts.get("build_fts", True),
                             timestamp_columns=t.get("timestamp_columns"),
                             progress=progress, cancel=cancel,
                         ))
                     else:
                         results.append(self.ingest_xlsx_sheet(
-                            job["path"], t["table"], name=t.get("name"),
+                            read_path, t["table"], name=t.get("name"),
                             build_fts=opts.get("build_fts", True),
                             progress=progress, cancel=cancel,
                         ))
                     with self._ingest_jobs_lock:
                         job["tables_done"] = i + 1
             # Before the job reads as done, so the source list the client
-            # fetches on that never shows the spool's path.
+            # fetches on that never shows the spool's path — or a gzipped
+            # file's decompressed copy, which is as temporary.
             if job["recorded_path"] is not None:
-                self.record_upload_path(job["path"], job["recorded_path"])
-            # Directory import: drop each new table into the folder that
-            # mirrors its on-disk path (created once, shared across the
-            # tree), and bring it in CLOSED — a folder import can be dozens
-            # of files, and opening a tab per file buries the working set.
-            # They're one click away in the folder tree. folder_path is ""
-            # for a file at the scan root, which stays open like a single
-            # import.
+                self.record_upload_path(job["read_path"], job["recorded_path"])
+            # The table folder the analyst chose in the import dialog
+            # (folder_id), and under it, for a directory import, the folder
+            # that mirrors the file's on-disk path (folder_path, created
+            # once and shared across the tree). See file_imported_sources.
+            self._file_job_results_quietly(job, results)
+            # A directory import brings a file from a subfolder in CLOSED —
+            # a folder import can be dozens of files, and opening a tab per
+            # file buries the working set. They're one click away in the
+            # folder tree. folder_path is "" for a file at the scan root,
+            # which stays open like a single import, and so does a table
+            # filed under a chosen folder: the analyst imported it to look
+            # at it.
             if opts.get("folder_path"):
-                fid = self.ensure_folder_path(opts["folder_path"])
                 for r in results:
-                    if fid is not None:
-                        self.set_source_folder(r["id"], fid)
                     self.set_tab_open(r["id"], False)
             with self._ingest_jobs_lock:
                 job["status"] = "done"
@@ -6980,7 +7933,8 @@ class Store:
                                            "ragged_rows", "suspect_quote_rows", "bad_records",
                                            "first_bad_line", "key_collisions", "encoding",
                                            "cp1252_bytes", "undecodable_values",
-                                           "record_layout", "torn_bytes")}
+                                           "record_layout", "torn_bytes", "unparsed_lines",
+                                           "syslog_year", "year_from")}
                     for r in results
                 ]
             wlog.record("info", f"Import finished: {job['name']} ({job['kind']}) — "
@@ -6988,8 +7942,10 @@ class Store:
                                 f" (table{'s' if len(job['source_ids']) != 1 else ''} "
                                 f"{', '.join(str(i) for i in job['source_ids'])})")
         except IngestCancelled:
-            # The tables a multi-table job finished before the cancel stay.
+            # The tables a multi-table job finished before the cancel stay,
+            # filed where the import was asked to put them.
             self._record_upload_path_quietly(job)
+            self._file_job_results_quietly(job, results)
             with self._ingest_jobs_lock:
                 job["status"] = "cancelled"
             wlog.record("info", f"{self._job_noun(job)} cancelled: {job['name']} ({job['kind']}) "
@@ -6997,12 +7953,30 @@ class Store:
         except Exception as e:  # noqa: BLE001 — surfaced to the UI as job.error
             # And so does what a failed one committed before the error.
             self._record_upload_path_quietly(job)
+            self._file_job_results_quietly(job, results)
+            # A full disk is said as one — "database or disk is full"
+            # against a line number was all an analyst got (diskspace's
+            # docstring). The job's row gets one line, the log the rest.
+            full = diskspace.is_disk_full(e)
+            if full:
+                outcome, advice = self._disk_full_outcome(job, e, results)
+                places = self.storage_places()
+                msg = diskspace.brief(outcome, places)
+            else:
+                msg = str(e)
             with self._ingest_jobs_lock:
                 job["status"] = "error"
-                job["error"] = str(e)
+                job["error"] = msg
+                job["error_kind"] = "disk_full" if full else None
             # The toast this becomes is gone in seconds; this is the record.
-            wlog.record("error", f"{self._job_noun(job)} failed: {job['name']} ({job['kind']}) — "
-                                 f"{type(e).__name__}: {e}")
+            if full:
+                cause = diskspace.root_cause(e)
+                wlog.record("error", f"{self._job_noun(job)} failed: {job['name']} ({job['kind']}) — "
+                                     f"{diskspace.message(outcome, advice, places)} "
+                                     f"[{type(cause).__name__}: {cause}]")
+            else:
+                wlog.record("error", f"{self._job_noun(job)} failed: {job['name']} ({job['kind']}) — "
+                                     f"{type(e).__name__}: {e}")
         finally:
             with self._ingest_jobs_lock:
                 job["finished_at"] = time.time()
@@ -7037,12 +8011,67 @@ class Store:
         # this (the failure may have been the database itself) is not.
         if job.get("recorded_path") is not None:
             with contextlib.suppress(sqlite3.Error):
-                self.record_upload_path(job["path"], job["recorded_path"])
+                self.record_upload_path(job["read_path"], job["recorded_path"])
+
+    def _file_job_results_quietly(self, job: dict, results: list[dict]) -> None:
+        """File a job's tables under the folder it was asked for. Never the
+        reason a job fails: by now the rows are in the case, and a table
+        left at the top of the sidebar is a drag away from where it
+        belongs, where an import reported as failed is one the analyst
+        runs again — and then has twice."""
+        opts = job.get("options") or {}
+        if not results or (opts.get("folder_id") is None and not opts.get("folder_path")):
+            return
+        try:
+            self.file_imported_sources([r["id"] for r in results], folder_id=opts.get("folder_id"),
+                                       folder_path=opts.get("folder_path"))
+        except Exception as e:  # noqa: BLE001 — logged; the import itself stands
+            wlog.record("warn", f"{job['name']}: imported, but not filed in its table folder ({e})")
+
+    def storage_places(self, *, views: bool = False) -> list[tuple[str, str]]:
+        """The folders this case writes to, as (label, folder), for saying
+        where the room ran out (diskspace.free_space): the case file's
+        folder, and the temp folder — upload spools, and SQLite's own temp
+        files (temp_store=FILE), which an index build sorts through. With
+        `views`, the views database's folder too (/dev/shm on Linux; the
+        temp folder elsewhere, where it adds nothing)."""
+        places = [("the case", os.path.dirname(os.path.abspath(self.path))),
+                  ("the temp folder", tempfile.gettempdir())]
+        views_path = getattr(self, "_views_path", None)
+        if views and views_path:
+            places.append(("Winnow's scratch folder", os.path.dirname(views_path)))
+        return places
+
+    def _disk_full_outcome(self, job: dict, e: BaseException, results: list[dict]) -> tuple[str, str]:
+        """(what happened, what to do) for a job the disk filling stopped,
+        for diskspace.brief and .message. The reader that stopped knows
+        what it kept (a DiskFullError in the chain); a failure outside one
+        — a multi-table job between tables — did not get far enough to
+        keep anything of the table it was on."""
+        if job.get("kind") == "derive":
+            return "The column was not built", "derive it again"
+        found = diskspace.find_disk_full_error(e)
+        if not results:
+            if found is not None:
+                return found.outcome, found.advice
+            return "The import did not finish", "import the file again"
+        n = len(results)
+        first = f"the first {n} tables were" if n != 1 else "the first table was"
+        if found is not None and found.kept:
+            # The next table's rows, when the full disk stopped their removal.
+            outcome = (f"{first[0].upper()}{first[1:]} imported, and {found.kept:,} "
+                       f"{found.unit if found.kept != 1 else found.unit[:-1]} of the next "
+                       f"{'were' if found.kept != 1 else 'was'} left in a partial table that "
+                       "could not be removed")
+        else:
+            outcome = f"Only {first} imported"
+        return outcome, "delete the tables it kept and import the file again"
 
     def _ingest_job_snapshot(self, job: dict) -> dict:
         keys = ("job_id", "kind", "name", "status", "rows_done", "units_done",
                 "units_total", "unit", "tables_done", "tables_total", "current_table",
-                "source_ids", "result", "error", "cancelled", "started_at", "finished_at")
+                "source_ids", "result", "error", "error_kind", "cancelled", "started_at",
+                "finished_at", "decompressing")
         with self._ingest_jobs_lock:
             return {k: job[k] for k in keys}
 
@@ -7336,6 +8365,16 @@ class Store:
             first = head.splitlines()[0] if head else ""
             return max(",\t;|", key=first.count)
 
+    def _content_hash(self, path: str) -> str:
+        """_quick_hash of what a reader will actually read: the
+        decompressed content of a gzipped single file. What an import of
+        that file records (reads_gzipped hashes the copy), so a session's
+        fingerprint and a re-import's agree — and a gzip stream has no
+        random access, which is why this is a whole pass and _quick_hash
+        is two reads."""
+        with gzipped.decompressed(path) as real:
+            return self._quick_hash(real)
+
     @staticmethod
     def _quick_hash(path: str) -> str:
         """Size + head/tail digest. Fast on multi-GB files and stable enough to
@@ -7483,44 +8522,89 @@ class Store:
                 return
             if not self._folder_exists(folder_id):
                 raise ValueError("That folder no longer exists")
-            if pos is None:
-                pos = (self.db.execute(
-                    "SELECT COALESCE(MAX(pos), -1) + 1 FROM source_folder_map WHERE folder_id=?",
-                    (folder_id,)).fetchone()[0])
-            self.db.execute(
-                "INSERT INTO source_folder_map(source_id, folder_id, pos) VALUES (?,?,?) "
-                "ON CONFLICT(source_id) DO UPDATE SET folder_id=excluded.folder_id, pos=excluded.pos",
-                (source_id, folder_id, pos))
+            self._file_source_locked(source_id, folder_id, pos)
+
+    def _file_source_locked(self, source_id: int, folder_id: int, pos: int | None = None) -> None:
+        # The caller holds self.lock inside a transaction, and has checked
+        # that folder_id exists.
+        if pos is None:
+            pos = (self.db.execute(
+                "SELECT COALESCE(MAX(pos), -1) + 1 FROM source_folder_map WHERE folder_id=?",
+                (folder_id,)).fetchone()[0])
+        self.db.execute(
+            "INSERT INTO source_folder_map(source_id, folder_id, pos) VALUES (?,?,?) "
+            "ON CONFLICT(source_id) DO UPDATE SET folder_id=excluded.folder_id, pos=excluded.pos",
+            (source_id, folder_id, pos))
+
+    def folder_exists(self, folder_id: int) -> bool:
+        """Whether this case has a table folder with this id — what an
+        import route asks before it starts a job that would file its tables
+        there, so a stale id is refused up front rather than noticed after
+        the rows are in."""
+        with self._reader() as ro:
+            return ro.execute("SELECT 1 FROM source_folders WHERE id=?", (folder_id,)).fetchone() is not None
 
     def ensure_folder_path(self, path: str, parent_id: int | None = None) -> int | None:
         """Find-or-create a nested folder chain from a posix path
         ("RegistryHives/Users"), returning the leaf folder's id. Empty path
-        (a file at the scan root) returns None — the caller leaves the
+        (a file at the scan root) returns parent_id — None leaves the
         source ungrouped. Reused across a directory import so a tree of
         files lands in one shared folder structure, not a folder per file."""
-        parts = [p.strip() for p in (path or "").replace("\\", "/").split("/")]
-        parts = [p for p in parts if p and p not in (".", "..")]
-        if not parts:
-            return parent_id
-        cur = parent_id
         # One transaction for the whole chain: two directory-import jobs
         # (MAX_CONCURRENT_INGESTS=2) that share a folder would otherwise both
         # miss the find and both insert a duplicate.
         with self.lock, self.db:
-            for part in parts:
-                row = self.db.execute(
-                    "SELECT id FROM source_folders WHERE parent_id IS ? AND name=? COLLATE NOCASE",
-                    (cur, part)).fetchone()
-                if row:
-                    cur = row["id"]
-                else:
-                    pos = (self.db.execute(
-                        "SELECT COALESCE(MAX(pos), -1) + 1 FROM source_folders WHERE parent_id IS ?",
-                        (cur,)).fetchone()[0])
-                    cur = self.db.execute(
-                        "INSERT INTO source_folders(name, parent_id, pos) VALUES (?,?,?)",
-                        (part, cur, pos)).lastrowid
+            return self._ensure_folder_path_locked(path, parent_id)
+
+    def _ensure_folder_path_locked(self, path: str, parent_id: int | None) -> int | None:
+        parts = [p.strip() for p in (path or "").replace("\\", "/").split("/")]
+        parts = [p for p in parts if p and p not in (".", "..")]
+        cur = parent_id
+        for part in parts:
+            row = self.db.execute(
+                "SELECT id FROM source_folders WHERE parent_id IS ? AND name=? COLLATE NOCASE",
+                (cur, part)).fetchone()
+            if row:
+                cur = row["id"]
+            else:
+                pos = (self.db.execute(
+                    "SELECT COALESCE(MAX(pos), -1) + 1 FROM source_folders WHERE parent_id IS ?",
+                    (cur,)).fetchone()[0])
+                cur = self.db.execute(
+                    "INSERT INTO source_folders(name, parent_id, pos) VALUES (?,?,?)",
+                    (part, cur, pos)).lastrowid
         return cur
+
+    def file_imported_sources(self, source_ids: Sequence[int], *, folder_id: int | None = None,
+                              folder_path: str | None = None) -> int | None:
+        """File the tables an import just made: under `folder_id`, the
+        table folder the analyst chose in the import dialog (None: the top
+        of the sidebar), and beneath that, for a directory import, the
+        folder chain `folder_path` mirrors from disk ("RegistryHives/Users",
+        found or created — ensure_folder_path). Returns the folder the
+        tables went into, or None when they stay at the top.
+
+        One transaction, under the lock, because the folder can be deleted
+        while a long import runs: checked and used in the same step, a
+        folder that is gone by the time the rows are in leaves the tables
+        at the top level — with a line in the log — rather than failing an
+        import whose rows are already committed, or hanging a mirrored
+        subfolder off a parent id that no longer exists, where nothing in
+        the sidebar would ever show it."""
+        ids = [int(i) for i in source_ids]
+        with self.lock, self.db:
+            parent = folder_id
+            if parent is not None and not self._folder_exists(parent):
+                wlog.record("warn", f"The table folder chosen for table{'s' if len(ids) != 1 else ''} "
+                                    f"{', '.join(str(i) for i in ids)} was deleted while it imported; "
+                                    "filed at the top level instead")
+                parent = None
+            fid = self._ensure_folder_path_locked(folder_path or "", parent)
+            if fid is None:
+                return None
+            for sid in ids:
+                self._file_source_locked(sid, fid)
+        return fid
 
     def list_sources(self) -> list[dict]:
         """Bulk per-source annotation (is_open / tagged_row_count /
@@ -7627,11 +8711,59 @@ class Store:
                 if cur.rowcount == 0:
                     raise KeyError(f"No merge {-source_id}")
         else:
+            before = self._table_label(self._source_lite(source_id))
             with self.lock, self.db:
                 cur = self.db.execute("UPDATE sources SET nickname=? WHERE id=?", (nickname, source_id))
                 if cur.rowcount == 0:
                     raise KeyError(f"No table {source_id}")
+            if self._table_label(self._source_lite(source_id)) != before:
+                self._recompute_table_labels(source_id)
         return self.get_source(source_id)
+
+    def _recompute_table_labels(self, source_id: int) -> None:
+        """Re-derive this table's columns that write its name (Row as JSON
+        with a merge's From table column — timeparse.table_label_input),
+        after a rename changed it. The merge's From table column shows the
+        new name at once, being computed per query (_member_projection);
+        these hold the old one until recomputed, and a row whose JSON
+        disagrees with its own From table cell would be the column saying
+        something the case does not.
+
+        One job for all of them, as the cascade after a re-derive runs
+        (_cascade_dependent_derives), and it cascades on in turn to
+        anything derived from them. A column still building is left to
+        its own job, since two jobs writing one column race; that job
+        read the name when it started, so a rename during it is the one
+        case Re-derive has to put right. Recorded rather than raised on
+        failure: the rename itself has happened."""
+        defs = [d for d in self.list_derived_columns(source_id)
+                if timeparse.table_label_input(d["op_id"], d["input_column"], d.get("params"))]
+        ready = [d for d in defs if d["status"] != "building"]
+        if not ready:
+            return
+        try:
+            with self.lock, self.db:
+                self.db.executemany(
+                    "UPDATE derived_columns SET status='building', parse_failures=NULL WHERE id=?",
+                    [(d["id"],) for d in ready],
+                )
+            self.start_ingest_job(
+                "derive", "", name=(f"{ready[0]['name']} (recomputed — the table was renamed)"
+                                    if len(ready) == 1 else f"{len(ready)} columns (recomputed — the table was renamed)"),
+                options={"def_ids": [d["id"] for d in ready], "drop_on_cancel": False,
+                         "previous": ready,
+                         "units_total": self._source_lite(source_id)["row_count"]},
+            )
+        except Exception as e:  # noqa: BLE001 — the rename stands; say what was not recomputed
+            wlog.record("warn", f"Not recomputed after a rename: {', '.join(d['name'] for d in ready)} "
+                                f"still name the table by its old name — re-derive them "
+                                f"({type(e).__name__}: {e})")
+            with contextlib.suppress(Exception):
+                with self.lock, self.db:
+                    self.db.executemany(
+                        "UPDATE derived_columns SET status='partial' WHERE id=? AND status='building'",
+                        [(d["id"],) for d in ready],
+                    )
 
     def set_source_path(self, source_id: int, path: str | None) -> None:
         """Where a table says it was imported from, when that is not the
@@ -7697,9 +8829,12 @@ class Store:
         # a number column, and sort, compare and group as numbers. The op
         # can't say so up front — the same regex capture is a host name
         # in one column and a byte count in the next.
+        # The same goes for timestamps in the exact shape the datetime ops
+        # write (_infer_derived_type): a coalesce of two such columns is a
+        # datetime column, not text that happens to look like one.
         typ = op.get("value_type", "datetime")
-        if typ == "text" and r["inferred_type"] == "number":
-            typ = "number"
+        if typ == "text" and r["inferred_type"] in ("number", "datetime"):
+            typ = r["inferred_type"]
         return {
             "name": r["name"],
             "type": typ,
@@ -7711,6 +8846,10 @@ class Store:
             "derived_kind": op.get("derived_kind", "datetime"),
             "derived_status": r["status"],
             "parse_failures": r["parse_failures"],
+            # How much of a second a timestamp column carries (0, 3, 6;
+            # None until looked at): what the default display format
+            # widens to show (_derived_subsecond).
+            "subsecond": r["subsecond"],
             # The params come along so the UI can show what the column is
             # defined by without a second round trip — for an extracted
             # column that's the field path, which is the whole definition.
@@ -7837,16 +8976,24 @@ class Store:
         on the member that lacks it, never one member's header read as the
         other's data.
 
-        Derived columns keep their older, stricter rule: exposed only when
-        present on ALL members under the same name, each read from its own
-        drv_ sidecar. The source column, when on, comes first."""
+        Derived columns follow the same rule, after the file columns and
+        matched by name among derived columns only: 'all' shows one any
+        member has, empty in the rows of the members without it, and
+        'shared' only one every member has. Each member reads its own
+        drv_ sidecar. A derived column named like a file column of the
+        merge is not shown: the file column is (_member_column). They used
+        to need every member whatever the mode, which hid a column derived
+        on one table from every merge it was in. The source column, when
+        on, comes first."""
         seen: dict[str, dict] = {}
         counts: dict[str, int] = {}
+        derived: dict[str, list[dict]] = {}
         for m in members:
             for c in m["columns"]:
-                if c.get("derived"):
-                    continue
                 k = _col_key(c["name"])
+                if c.get("derived"):
+                    derived.setdefault(k, []).append(m)
+                    continue
                 if k not in seen:
                     seen[k] = c
                 counts[k] = counts.get(k, 0) + 1
@@ -7854,39 +9001,48 @@ class Store:
         if row["col_mode"] == "shared":
             keys = [k for k in keys if counts[k] == len(members)]
         cols = [seen[k] for k in keys]
-        taken = set(keys)
-        for c in members[0]["columns"]:
-            if not c.get("derived") or _col_key(c["name"]) in taken:
+        # A file column's name, shown or not, is never a derived column's
+        # too: the members with the file column would read it as NULL
+        # (_member_column).
+        taken = set(seen)
+        for k, holders in derived.items():
+            if k in taken:
                 continue
-            twins = [next((mc for mc in m["columns"] if mc.get("derived")
-                           and _col_key(mc["name"]) == _col_key(c["name"])), None)
-                     for m in members[1:]]
-            if any(t is None for t in twins):
+            if row["col_mode"] == "shared" and len(holders) < len(members):
                 continue
-            # One column over every member, so it says what all of them
-            # hold: still building if any member is (a re-derive on the
-            # merge runs a job per member), and the failures summed — the
-            # "Show N unparsed rows" filter it offers matches rows in every
-            # member. The id stays the first member's; the remove and
-            # re-derive routes take the merge's id beside it and act on
-            # every member's definition (_derived_scope).
-            every = [c] + twins
+            every = [next(mc for mc in m["columns"] if mc.get("derived") and _col_key(mc["name"]) == k)
+                     for m in holders]
+            c = every[0]
+            # One column over every member that has it, so it says what
+            # all of them hold: still building if any member is (a
+            # re-derive on the merge runs a job per member), and the
+            # failures summed — the "Show N unparsed rows" filter it
+            # offers matches rows in every member. The id is the first
+            # holder's; the remove and re-derive routes take the merge's
+            # id beside it and act on every member's definition
+            # (_derived_scope).
             failures = [x.get("parse_failures") for x in every]
             # Typed by every member's values, not the first member's: a
             # number on the merge only when no member holds text. A
             # member with nothing in the column (a host whose log never
             # has the field) says nothing either way, or one quiet host
             # would put the whole merge back to sorting as text.
+            # A datetime the same way: only when every member's copy is.
             held = {x.get("inferred_type") for x in every} - {None, "empty"}
             typ = c["type"]
             if held and all(timeparse.OPERATIONS.get(x.get("derived_op"), {}).get("value_type") == "text"
                             for x in every):
-                typ = "number" if held == {"number"} else "text"
+                typ = next(iter(held)) if held in ({"number"}, {"datetime"}) else "text"
+            # And as much of a second as any member's copy carries, so a
+            # member whose times are milliseconds is not shown cut to the
+            # second because the first member's are whole seconds.
+            subs = [x.get("subsecond") for x in every if x.get("subsecond") is not None]
             cols.append({**c,
                          "type": typ,
                          "derived_status": max((x.get("derived_status") for x in every),
                                                key=lambda s: _DERIVED_STATUS_RANK.get(s, 4)),
-                         "parse_failures": None if None in failures else sum(failures)})
+                         "parse_failures": None if None in failures else sum(failures),
+                         "subsecond": max(subs) if subs else None})
         if row["source_column"]:
             name = MERGE_SOURCE_COLUMN
             n = 2
@@ -7901,6 +9057,14 @@ class Store:
         keys = _member_keys(member)
         return [c["name"] for c in columns
                 if not c.get("source_column") and _member_column(member, c, keys) is None]
+
+    @staticmethod
+    def _table_label(src: dict) -> str:
+        """What a merge's "From table" column says for a member's rows: its
+        nickname, else its file's name. One place, because a derive that
+        reads that column (timeparse.table_label_input) has to write the
+        same words the merge shows."""
+        return src.get("nickname") or src["name"]
 
     @staticmethod
     def _member_projection(merge_src: dict, msrc: dict) -> list[str] | None:
@@ -7929,7 +9093,7 @@ class Store:
             tuple((c["name"], bool(c.get("derived")), bool(c.get("source_column")))
                   for c in merge_src["columns"]),
             tuple((c["name"], bool(c.get("derived"))) for c in msrc["columns"]),
-            msrc.get("nickname") or msrc["name"])
+            Store._table_label(msrc))
         return None if got is None else list(got)
 
     def _member_read_src(self, merge_src: dict, msrc: dict) -> dict:
@@ -8234,6 +9398,35 @@ class Store:
                     out.append({"id": r["id"], "name": r["name"]})
         return out
 
+    def _settle_failed_ingest(self, source_id: int, total: int, error: Exception, *,
+                              drop_empty: bool = True) -> Exception:
+        """What becomes of the table an import reader was writing when it
+        failed, and the error it then raises.
+
+        A full disk takes the table with it, rows and all. Kept, it was a
+        partial table that looked complete in every list, and the analyst
+        had to find it and delete it before importing the file again —
+        which they have to do in full anyway. If the full disk stops the
+        removal too, the rows stay where they are and the DiskFullError
+        still counts them, so the message says a partial table was left.
+
+        Any other failure keeps what committed, with an accurate row_count
+        (ingest_csv's partial-import contract), unless nothing did: an
+        empty table would look exactly like a real empty import
+        (`drop_empty`)."""
+        full = diskspace.find_disk_full_error(error)
+        if full is not None:
+            try:
+                self.drop_source(source_id)
+            except Exception as e:  # noqa: BLE001 — the import's own error is the one to raise
+                wlog.record("warn", f"Table {source_id} ({total:,} rows) was left behind by an import "
+                                    f"the disk stopped, and could not be removed: {e}")
+            else:
+                full.kept = 0
+        elif not total and drop_empty:
+            self.drop_source(source_id)
+        return error
+
     def drop_source(self, source_id: int) -> None:
         """Delete a table and every sidecar keyed by its id.
 
@@ -8422,13 +9615,18 @@ class Store:
 
     def list_derived_columns(self, source_id: int) -> list[dict]:
         if source_id < 0:
-            # A merge's derived columns are the ones its column list exposes
-            # (present on every member) — represented by the first member's
-            # definitions, since that's the canonical column source.
+            # A merge's derived columns are the ones its column list exposes,
+            # each represented by the definition whose id that column
+            # carries: the first member that has it (_merge_columns), which
+            # need not be the first member at all.
             src = self._source_lite(source_id)
-            exposed = {c["name"].lower() for c in src["columns"] if c.get("derived")}
-            first = self._resolve_members(source_id)[0]["source_id"]
-            return [d for d in self.list_derived_columns(first) if d["name"].lower() in exposed]
+            ids = [c["derived_id"] for c in src["columns"] if c.get("derived")]
+            if not ids:
+                return []
+            with self._reader() as ro:
+                rows = {r["id"]: r for r in ro.execute(
+                    f"SELECT * FROM derived_columns WHERE id IN ({','.join('?' * len(ids))})", ids)}
+            return [self._derived_dict(rows[i]) for i in ids if i in rows]
         with self._reader() as ro:
             rows = ro.execute(
                 "SELECT * FROM derived_columns WHERE source_id=? ORDER BY id", (source_id,)
@@ -8449,7 +9647,8 @@ class Store:
         return None
 
     def add_derived_column(self, source_id: int, name: str, input_column: str,
-                           op_id: str, params: dict | None = None) -> dict:
+                           op_id: str, params: dict | None = None,
+                           absent: Iterable[str] = ()) -> dict:
         """Define a derived column and kick off its backfill job.
 
         The values are materialised into the drv_<source_id> sidecar rather
@@ -8462,7 +9661,12 @@ class Store:
         concerned: if the job cannot be started (OpCancelled, the case
         closing), the definition is rolled back and the refusal raised —
         the same cancel-drops-the-partial-column contract this job carries
-        in `drop_on_cancel`."""
+        in `drop_on_cancel`.
+
+        `absent` (a real table only) names inputs the table may lack and
+        read as empty — what a session records for a column that was made
+        on a merge (_session_derived_def). On a merge the members' absent
+        inputs are worked out here, from the merge's columns."""
         if source_id < 0:
             # A merge has no table of its own — creating "on the merge"
             # means creating the same column on every member, after which
@@ -8470,20 +9674,31 @@ class Store:
             # All-or-nothing: validate against every member before touching
             # any, so a name collision on member 3 doesn't leave members
             # 1-2 with a column the merge never grows.
+            #
+            # The inputs are the MERGE's columns, not each member's: a
+            # member that lacks one reads it as empty, exactly as the merge
+            # shows that member's rows (_merge_derive_absent). Coalescing
+            # EvtxECmd's TimeCreated with MFTECmd's Created0x10 is the case
+            # this exists for — each column is on one table only, which is
+            # the whole reason to coalesce them.
             members = self._resolve_members(source_id)
+            # The merge's "From table" column, when the op can read it,
+            # is each member's own name (_merge_derive_params).
+            params = self._merge_derive_params(self._source_lite(source_id), op_id, input_column, params)
+            inputs = timeparse.op_inputs(op_id, input_column, params)
+            absent: dict[int, set[str]] = {}
             for m in members:
                 msrc = self._source_lite(m["source_id"])
                 if self._find_column(msrc, (name or "").strip()):
                     raise ValueError(
                         f"Member table {msrc['name']!r} already has a column called {(name or '').strip()!r}")
-                for col in timeparse.op_inputs(op_id, input_column, params):
-                    if self._find_column(msrc, col) is None:
-                        raise ValueError(f"Member table {msrc['name']!r} has no column {col!r}")
+                absent[m["source_id"]] = self._merge_derive_absent(msrc, inputs)
             def_ids: list[int] = []
             try:
                 for m in members:
                     def_ids.append(self._define_derived_column(
-                        m["source_id"], name, input_column, op_id, params))
+                        m["source_id"], name, input_column, op_id, params,
+                        absent=absent[m["source_id"]]))
             except Exception:
                 # A check only a member's own definition makes (an input
                 # still building there) — the members before it go too.
@@ -8495,7 +9710,8 @@ class Store:
                     "member_definitions": definitions,
                     "job_id": job["job_id"],
                     "job_ids": [job["job_id"]]}
-        def_id = self._define_derived_column(source_id, name, input_column, op_id, params)
+        def_id = self._define_derived_column(source_id, name, input_column, op_id, params,
+                                             absent=absent)
         # Read back BEFORE the job starts: a backfill that fails at once
         # removes the column (_fail_derive_backfill), and on a busy machine
         # it can do that before this thread gets to the return below.
@@ -8536,15 +9752,119 @@ class Store:
             self._rollback_derive_definitions([d for ids in parts for d in ids])
             raise
 
+    def _check_merge_derive_inputs(self, merge_src: dict, inputs: Iterable[str]) -> None:
+        """What a derive on a merge may read: any column the merge shows,
+        whether every member has it or only some do — but not the merge's
+        own "From table" column, which is a label for each row's table
+        that no member holds, so a column derived from it would be empty
+        on every row. The exception is an op that can read it as each
+        table's name (Row as JSON), which _merge_derive_params takes out
+        of `inputs` before asking here."""
+        for col in inputs:
+            entry = self._find_column(merge_src, col)
+            if entry is None:
+                raise ValueError(f"This merge has no column called {col!r}")
+            if entry.get("source_column"):
+                raise ValueError(f"{entry['name']!r} names the table each row came from, which none of "
+                                 f"the merged tables holds as a column — it can't be derived from, "
+                                 f"only included in Row as JSON")
+
+    def _merge_derive_params(self, merge_src: dict, op_id: str, input_column: str,
+                             params: dict | None) -> dict:
+        """`params` for a derive made on a merge, its inputs checked
+        (_check_merge_derive_inputs) and its table-label param said by the
+        merge rather than by the caller: the input that is the merge's
+        "From table" column when the op can read one
+        (timeparse.table_label_param), and nothing otherwise. Each member's
+        definition then reads that input as the member's own name
+        (_input_ref), which is what the merge shows in its rows — so Row as
+        JSON on a merge can say which table each row came from. An op
+        without the param is refused that column, as before."""
+        out = dict(params or {})
+        key = timeparse.table_label_param(op_id)
+        if key:
+            out.pop(key, None)
+        label = None
+        rest = []
+        for col in timeparse.op_inputs(op_id, input_column, out):
+            entry = self._find_column(merge_src, col)
+            if key and entry is not None and entry.get("source_column"):
+                label = col
+            else:
+                rest.append(col)
+        self._check_merge_derive_inputs(merge_src, rest)
+        if label is not None:
+            out[key] = label
+        return out
+
+    def _settle_table_label(self, op_id: str, input_column: str, params: dict) -> dict:
+        """Validated `params` without a table-label param that names none
+        of the inputs: the analyst took the From table column out of the
+        list, so nothing reads as the table's name any more."""
+        key = timeparse.table_label_param(op_id)
+        if key and key in params and timeparse.table_label_input(op_id, input_column, params) is None:
+            params = {k: v for k, v in params.items() if k != key}
+        return params
+
+    def _merge_derive_absent(self, msrc: dict, inputs: Iterable[str]) -> set[str]:
+        """The inputs of a derive made on a merge that one member lacks
+        (lower-cased, as _find_column matches): that member's definition
+        still names them, and reads each as empty (_input_ref)."""
+        return {c.lower() for c in inputs if self._find_column(msrc, c) is None}
+
+    def _input_ref(self, src: dict, column: str, alias: str | None = None,
+                   label: str | None = None) -> str:
+        """_col_ref for one input of a derived column, or NULL when the
+        table has no such column. A definition made on a merge names the
+        merge's columns, and a member that lacks one reads it as empty —
+        what the merge itself shows for that member's rows
+        (_member_projection) — so the member's column holds what the merge
+        would compute for those rows. Every reader of a definition's
+        inputs (the backfill, the failure count, the preview) goes through
+        here rather than _col_ref, which would spell a missing column into
+        the SQL and fail the statement.
+
+        `label` is the input that reads as the table's own name
+        (timeparse.table_label_input): the merge's "From table" column,
+        which the merge fills with each member's name. It is that name as
+        a constant, whatever columns the table has."""
+        if label is not None and column.lower() == label.lower():
+            return _sql_text_literal(self._table_label(src))
+        if self._find_column(src, column) is None:
+            return "NULL"
+        return self._col_ref(src, column, alias) if alias else self._col_ref(src, column)
+
+    def _multi_input_state(self, src: dict, inputs: list[str]) -> dict:
+        """The `state` a multi-input op starts from on table `src`: its
+        inputs in order (row_json's keys) and each one's type there, None
+        for one the table lacks (_input_ref reads it as empty). Coalesce
+        reads the types: over datetime columns only it writes each time
+        canonical, so the column is a datetime column however each input
+        stores its times (combine._coalesce). Per table, so a merge's
+        members are each judged on the columns they have, the way each
+        member's backfill reads them; the backfill and both previews build
+        it here so they cannot disagree."""
+        return {"inputs": list(inputs),
+                "input_types": [(self._find_column(src, c) or {}).get("type") for c in inputs]}
+
     def _define_derived_column(self, source_id: int, name: str, input_column: str,
-                               op_id: str, params: dict | None) -> int:
+                               op_id: str, params: dict | None,
+                               absent: Iterable[str] = ()) -> int:
         """add_derived_column's checks and its definition row (status
         'building'), on one real table, without the job — so a merge can
-        make every member's before starting the one job that fills them."""
+        make every member's before starting the one job that fills them.
+
+        `absent` names inputs this table may lack (lower-cased): a merge's
+        column some other member has (_merge_derive_absent), or one a
+        session recorded the definition with. Each is read as empty. Any
+        other missing input is refused, as it always was — a plain table
+        gets no say-so to read a column it doesn't have."""
+        absent = {a.lower() for a in absent}
         op = timeparse.OPERATIONS.get(op_id)
         if op is None:
             raise ValueError(f"Unknown operation: {op_id}")
-        params = timeparse.validate_params(op_id, params)
+        params = self._settle_table_label(op_id, input_column, timeparse.validate_params(op_id, params))
+        label = timeparse.table_label_input(op_id, input_column, params)
         src = self._source_lite(source_id)
 
         name = (name or "").strip()
@@ -8560,10 +9880,14 @@ class Store:
         # Inputs: a parse operation reads one of the file's own columns; a
         # two-input operation (duration) can also read an already-built
         # derived datetime column, so deltas can chain off parsed values.
-        def _check_input(col: str, label: str) -> dict:
+        def _check_input(col: str, role: str) -> dict | None:
+            if label is not None and col.lower() == label.lower():
+                return None   # this table's own name, not a column (_input_ref)
             entry = self._find_column(src, col)
             if entry is None:
-                raise ValueError(f"No column called {col!r} to use as the {label}")
+                if col.lower() in absent:
+                    return None   # read as empty on this table (_input_ref)
+                raise ValueError(f"No column called {col!r} to use as the {role}")
             # A derived input is fine — chains are how a JSON field that
             # holds XML gets taken apart in two steps, and the backfill
             # already reads inputs through _col_ref/_from_clause, which
@@ -8653,8 +9977,13 @@ class Store:
             # Same fan-out contract as add_derived_column (invariant #9):
             # validate every spec against every member first, then create
             # the whole batch on each member — a collision anywhere fails
-            # before anything exists anywhere.
+            # before anything exists anywhere. The input is a column of
+            # the merge, and a member without it reads it as empty, as
+            # add_derived_column has it.
             members = self._resolve_members(source_id)
+            self._check_merge_derive_inputs(self._source_lite(source_id),
+                                            [str(spec.get("input_column") or "") for spec in specs])
+            absent: dict[int, set[str]] = {}
             for m in members:
                 msrc = self._source_lite(m["source_id"])
                 for spec in specs:
@@ -8662,13 +9991,13 @@ class Store:
                     if self._find_column(msrc, nm):
                         raise ValueError(
                             f"Member table {msrc['name']!r} already has a column called {nm!r}")
-                    if self._find_column(msrc, spec.get("input_column")) is None:
-                        raise ValueError(
-                            f"Member table {msrc['name']!r} has no column {spec.get('input_column')!r}")
+                absent[m["source_id"]] = self._merge_derive_absent(
+                    msrc, [str(spec.get("input_column") or "") for spec in specs])
             parts: list[list[int]] = []
             try:
                 for m in members:
-                    parts.append(self._define_derived_columns(m["source_id"], specs)[0])
+                    parts.append(self._define_derived_columns(m["source_id"], specs,
+                                                              absent=absent[m["source_id"]])[0])
             except Exception:
                 self._rollback_derive_definitions([d for ids in parts for d in ids])
                 raise
@@ -8700,10 +10029,12 @@ class Store:
     def _derive_batch_label(specs: list[dict]) -> str:
         return (specs[0].get("name") or "").strip() if len(specs) == 1 else f"{len(specs)} columns"
 
-    def _define_derived_columns(self, source_id: int, specs: list[dict]) -> tuple[list[int], str]:
+    def _define_derived_columns(self, source_id: int, specs: list[dict],
+                                absent: Iterable[str] = ()) -> tuple[list[int], str]:
         """add_derived_columns' checks and definition rows on one real
         table, without the job: (the new definition ids, the job's
-        label). See _define_derived_column."""
+        label). See _define_derived_column, `absent` included."""
+        absent = {a.lower() for a in absent}
         src = self._source_lite(source_id)
         drv = self._derived_table(source_id)
 
@@ -8731,12 +10062,12 @@ class Store:
             if name.lower() in taken:
                 raise ValueError(f"This table already has a column called {name!r}")
             entry = self._find_column(src, input_column)
-            if entry is None:
+            if entry is None and str(input_column or "").lower() not in absent:
                 raise ValueError(f"No column called {input_column!r} to read")
             # Same chain policy as add_derived_column: a derived input is
             # fine (flattening a derived JSON column is the natural second
             # step of a chain) — it just has to be finished.
-            if entry.get("derived") and entry.get("derived_status") != "ready":
+            if entry is not None and entry.get("derived") and entry.get("derived_status") != "ready":
                 raise ValueError(f"{input_column!r} is still building — wait for it to finish first")
             taken.add(name.lower())
             prepared.append({
@@ -9162,8 +10493,17 @@ class Store:
             raise ValueError(f"{scope[0]['name']!r} is not computed the same way on every table in "
                              f"this merge ({ways}) — re-derive it on each table on its own")
         prepared = []
+        merge_src = self._source_lite(source_id) if source_id is not None and source_id < 0 else None
         for d in scope:
-            new_params = timeparse.validate_params(d["op_id"], params if params is not None else d["params"])
+            raw = params if params is not None else d["params"]
+            if merge_src is not None:
+                # The From table column, on a merge, is said by the merge
+                # (_merge_derive_params) — added to the list now, or taken
+                # out of it.
+                raw = self._merge_derive_params(merge_src, d["op_id"], d["input_column"], raw)
+            new_params = self._settle_table_label(d["op_id"], d["input_column"],
+                                                  timeparse.validate_params(d["op_id"], raw))
+            self._check_rederive_inputs(d, new_params, merge_src)
             op = timeparse.OPERATIONS[d["op_id"]]
             if op.get("check"):
                 # Same as add_derived_column: an op that references the case
@@ -9212,6 +10552,27 @@ class Store:
         if len(scope) > 1:
             out.update(member_definitions=definitions, job_ids=[job["job_id"]])
         return out
+
+    def _check_rederive_inputs(self, d: dict, params: dict, merge_src: dict | None) -> None:
+        """Every column a re-derive's new params name has to be one its
+        table can read: a column of the table, or — since the backfill
+        reads a column the table lacks as empty (_input_ref) — one of the
+        merge's when the re-derive is made on a merge, or one the
+        definition already named (it was made on a merge whose other
+        members have it, and is being re-derived on its own table now).
+        Anything else is refused here, with nothing changed. Before a
+        missing column could be read as empty this was the backfill's
+        "no such column"; now it would be a silently empty column."""
+        src = self._source_lite(d["source_id"])
+        before = {c.lower() for c in timeparse.op_inputs(d["op_id"], d["input_column"], d.get("params"))}
+        label = (timeparse.table_label_input(d["op_id"], d["input_column"], params) or "").lower()
+        for col in timeparse.op_inputs(d["op_id"], d["input_column"], params):
+            if self._find_column(src, col) is not None or col.lower() in before or col.lower() == label:
+                continue
+            if merge_src is not None:
+                self._check_merge_derive_inputs(merge_src, [col])
+                continue
+            raise ValueError(f"No column called {col!r} in {src['name']!r}")
 
     def backfill_derived_column(self, def_id: int, progress=None, cancel=None,
                                 drop_on_cancel: bool = False) -> dict:
@@ -9368,31 +10729,43 @@ class Store:
             # definition reading it.
             slots: dict[str, int] = {}
 
-            def slot(col: str) -> int:
-                key = col.lower()
+            def slot(key: str) -> int:
                 if key not in slots:
                     slots[key] = len(slots)
                 return slots[key]
 
+            # The input a definition reads as this table's own name (a
+            # merge's From table column — timeparse.table_label_input) has
+            # a slot of its own: the same name, unmarked, in another
+            # definition of the same pass is a column like any other.
+            label_slot = "\0table label"
             plans = []
-            for d in defs:
-                op = timeparse.OPERATIONS[d["op_id"]]
-                inputs = timeparse.op_inputs(d["op_id"], d["input_column"], d["params"])
-                # state["inputs"]: the ordered column names behind the values
-                # parse_multi receives — an op that needs them (row_json's keys)
-                # reads them here rather than growing a second calling shape.
-                # Multi-input ops only: a stateful single-input op (syslog's
-                # year rollover) takes an empty dict as "fresh" and seeds it.
-                state = {"inputs": list(inputs)} if op["multi_input"] else {}
-                plans.append({"d": d, "op": op, "state": state, "slots": [slot(c) for c in inputs],
-                              "raised": 0, "first_error": None})
-            cols = list(slots.keys())
             # slot() keys case-insensitively but _col_ref needs the real name.
             real = {}
             for d in defs:
-                for c in timeparse.op_inputs(d["op_id"], d["input_column"], d["params"]):
-                    real[c.lower()] = c
-            sel = ", ".join(self._col_ref(src, real[c]) for c in cols)
+                op = timeparse.OPERATIONS[d["op_id"]]
+                inputs = timeparse.op_inputs(d["op_id"], d["input_column"], d["params"])
+                label = timeparse.table_label_input(d["op_id"], d["input_column"], d["params"])
+                keys = [label_slot if label is not None and c.lower() == label.lower() else c.lower()
+                        for c in inputs]
+                for c, k in zip(inputs, keys):
+                    real.setdefault(k, c)
+                # state["inputs"]: the ordered column names behind the values
+                # parse_multi receives — an op that needs them (row_json's keys)
+                # reads them here rather than growing a second calling shape;
+                # state["input_types"] their types on this table (coalesce's
+                # timestamps; _multi_input_state).
+                # Multi-input ops only: a stateful single-input op (syslog's
+                # year rollover) takes an empty dict as "fresh" and seeds it.
+                state = self._multi_input_state(src, inputs) if op["multi_input"] else {}
+                plans.append({"d": d, "op": op, "state": state, "slots": [slot(k) for k in keys],
+                              "raised": 0, "first_error": None})
+            cols = list(slots.keys())
+            # _input_ref: an input this table lacks (a merge's column only
+            # some members have) is NULL in every row; the table-label one
+            # is the table's name.
+            sel = ", ".join(self._input_ref(src, real[c], label=real[c] if c == label_slot else None)
+                            for c in cols)
 
             names = [d["name"] for d in defs]
             assigns = ", ".join(f"{q(n)}=excluded.{q(n)}" for n in names)
@@ -9472,7 +10845,8 @@ class Store:
             else:
                 with self.lock, self.db:
                     self.db.executemany(
-                        "UPDATE derived_columns SET status='partial', inferred_type=NULL WHERE id=?",
+                        "UPDATE derived_columns SET status='partial', inferred_type=NULL, subsecond=NULL "
+                        "WHERE id=?",
                         [(d["id"],) for d in defs],
                     )
                 # Half this pass's values and half the last one's, so its
@@ -9482,10 +10856,11 @@ class Store:
                     for d in defs:
                         with contextlib.suppress(Exception):
                             inferred = self._infer_derived_type(d)
+                            subsecond = self._derived_subsecond(d)
                             with self.lock, self.db:
                                 self.db.execute(
-                                    "UPDATE derived_columns SET inferred_type=? WHERE id=?",
-                                    (inferred, d["id"]))
+                                    "UPDATE derived_columns SET inferred_type=?, subsecond=? WHERE id=?",
+                                    (inferred, subsecond, d["id"]))
             raise
         except Exception:
             self._fail_derive_backfill(defs, wrote=rows_done > 0, drop=drop_on_cancel,
@@ -9503,16 +10878,23 @@ class Store:
                 failures = self._count_parse_failures(src, d)
             except Exception:  # noqa: BLE001 — see above
                 failures = None
-            # The same for its type: unknown (NULL) keeps the op's own until
-            # the next open looks again (_type_unlooked_derived_columns).
+            # The same for its type, and for how much of a second it
+            # carries: unknown (NULL) keeps the op's own type and the plain
+            # display format until the next open looks again
+            # (_type_unlooked_derived_columns).
             try:
                 inferred = self._infer_derived_type(d)
             except Exception:  # noqa: BLE001 — see above
                 inferred = None
+            try:
+                subsecond = self._derived_subsecond(d)
+            except Exception:  # noqa: BLE001 — see above
+                subsecond = None
             with self.lock, self.db:
                 self.db.execute(
-                    "UPDATE derived_columns SET status='ready', parse_failures=?, inferred_type=? WHERE id=?",
-                    (failures, inferred, d["id"]),
+                    "UPDATE derived_columns SET status='ready', parse_failures=?, inferred_type=?, "
+                    "subsecond=? WHERE id=?",
+                    (failures, inferred, subsecond, d["id"]),
                 )
             out_cols.append({"def_id": d["id"], "source_id": source_id, "name": d["name"],
                              "parse_failures": failures})
@@ -9585,7 +10967,8 @@ class Store:
         with contextlib.suppress(Exception):
             with self.lock, self.db:
                 self.db.executemany(
-                    "UPDATE derived_columns SET status='error', parse_failures=NULL, inferred_type=NULL WHERE id=?",
+                    "UPDATE derived_columns SET status='error', parse_failures=NULL, inferred_type=NULL, "
+                    "subsecond=NULL WHERE id=?",
                     [(d["id"],) for d in defs],
                 )
         source_id = defs[0]["source_id"]
@@ -9628,10 +11011,24 @@ class Store:
 
     def _infer_derived_type(self, d: dict, conn: sqlite3.Connection | None = None) -> str | None:
         """What a text-valued derived column holds, by the rule an imported
-        column is typed by (infer_type): 'number' when every non-empty
-        value matches NUM_RE, 'text' when one doesn't, 'empty' when there
-        are none. None for an op that has a type of its own (a timestamp
+        column is typed by (infer_type): 'number' when every value that
+        isn't blank or a NO_VALUE placeholder ("-", "N/A") matches NUM_RE
+        and there is one, 'text' when one doesn't, 'empty' when there are
+        none at all. None for an op that has a type of its own (a timestamp
         parse, a duration), which never needs looking at.
+
+        'datetime' when every value that isn't blank is a timestamp in
+        exactly the shape the datetime ops write ("YYYY-MM-DD HH:MM:SS",
+        then optionally a fraction; _sql_is_canonical_ts) — a coalesce of
+        EvtxECmd's TimeCreated and MFTECmd's Created0x10, or a JSON
+        field holding such stamps. Narrower than the import's DATE_RE on
+        purpose, and with no 80% allowance: every reader of a derived
+        datetime column takes it as canonical (text sort, the Timeline
+        and the timeframe filter compare it as stored, never through
+        TS_NORMALIZE), so a column is only called one when that is true
+        of every value. A US date, a "T" or a trailing zone keeps the
+        column text, as before; deriving a datetime column from it is
+        what makes it one.
 
         Read off the drv_ column as stored rather than tallied by the pass
         that wrote it, so it says the same thing however the values got
@@ -9640,19 +11037,74 @@ class Store:
         cheaper that approximates it, because _numeric_expr gates the sort
         and the comparisons on the same pattern — a column this calls
         'number' holds no value those would turn into NULL. A text column
-        answers at its first non-numeric value; a number column costs one
-        scan (~0.7s for 1.3M values), beside a pass that took seconds per
-        million rows."""
+        answers at its first value that is neither a number nor a
+        canonical timestamp; a number column costs one scan (~0.7s for
+        1.3M values), and a datetime one a second scan, in C (GLOB),
+        beside a pass that took seconds per million rows."""
         op = timeparse.OPERATIONS.get(d["op_id"]) or {}
         if op.get("value_type") != "text":
             return None
         drv, col = q(self._derived_table(d["source_id"])), q(d["name"])
 
+        said = _sql_has_value(col)
+
         def ask(c: sqlite3.Connection) -> str:
-            if c.execute(f"SELECT 1 FROM {drv} WHERE {col} <> '' AND NOT ({col} REGEXP ?) LIMIT 1",
+            if c.execute(f"SELECT 1 FROM {drv} WHERE {said} AND NOT ({col} REGEXP ?) LIMIT 1",
                          (NUM_RE.pattern,)).fetchone():
-                return "text"
-            return "number" if c.execute(f"SELECT 1 FROM {drv} WHERE {col} <> '' LIMIT 1").fetchone() else "empty"
+                # Not a number column. A timestamp one, if every value
+                # with anything in it is canonical — no placeholder
+                # allowance here, since "-" is not a time a text sort
+                # or the Timeline could place.
+                if c.execute(f"SELECT 1 FROM {drv} WHERE {col} <> '' "
+                             f"AND NOT {_sql_is_canonical_ts(col)} LIMIT 1").fetchone():
+                    return "text"
+                return "datetime"
+            if c.execute(f"SELECT 1 FROM {drv} WHERE {said} LIMIT 1").fetchone():
+                return "number"
+            # Nothing but "-" and the like is text, as infer_type has it.
+            return "text" if c.execute(f"SELECT 1 FROM {drv} WHERE {col} <> '' LIMIT 1").fetchone() else "empty"
+
+        if conn is not None:
+            return ask(conn)
+        with self._reader() as ro:
+            return ask(ro)
+
+    def _derived_subsecond(self, d: dict, conn: sqlite3.Connection | None = None) -> int | None:
+        """How much of a second a timestamp column's values carry: 6 when
+        any has a digit past the millisecond, else 3 when any has a
+        millisecond, else 0. None for an op that doesn't write timestamps.
+
+        The default display format is "YYYY-MM-DD HH:MM:SS", and a Unix
+        epoch in milliseconds converted to a timestamp was shown cut to the
+        second under it: the column held "…:40.087000" and the grid said
+        "…:40", the same as for every other row in that second. The client
+        widens that one format to .mmm or .ffffff for a column this says
+        carries a fraction (tsformat.js's tsFormatFor). Asked of the values
+        rather than of the op and its unit, because "auto" picks the unit
+        per value, a seconds column may carry a fraction on some rows, and
+        FILETIME writes .000000 for a whole second: a column whose
+        fractions are all zero carries none.
+
+        Read off the drv_ column as stored, for _infer_derived_type's
+        reason (a cancelled pass, a copy from another case, a case from
+        before this was recorded all say the same thing). In C, and
+        ordered so the usual columns stop early: one with no fraction is
+        one scan of short values, a microsecond one stops at its first
+        value. A millisecond one is the full scan."""
+        if not _writes_timestamps(d["op_id"]):
+            return None
+        drv, col = q(self._derived_table(d["source_id"])), q(d["name"])
+
+        def ask(c: sqlite3.Connection) -> int:
+            # Characters 21-23 are the milliseconds of "YYYY-MM-DD
+            # HH:MM:SS.ffffff", 24 on the rest of the fraction.
+            if not c.execute(f"SELECT 1 FROM {drv} WHERE length({col}) > 20 "
+                             f"AND substr({col}, 21) GLOB '*[1-9]*' LIMIT 1").fetchone():
+                return 0
+            if c.execute(f"SELECT 1 FROM {drv} WHERE length({col}) > 23 "
+                         f"AND substr({col}, 24) GLOB '*[1-9]*' LIMIT 1").fetchone():
+                return 6
+            return 3
 
         if conn is not None:
             return ask(conn)
@@ -9666,24 +11118,70 @@ class Store:
         TRIM there, and a row where every listed column is empty is an
         empty row, not a failed one (the preview counts the same way)."""
         inputs = timeparse.op_inputs(d["op_id"], d["input_column"], d.get("params"))
-        refs = [self._col_ref(src, c, alias) if alias else self._col_ref(src, c) for c in inputs]
-        if len(refs) == 1:
+        # An input the table lacks is empty in every row, so it is never
+        # what a row "had" (_input_ref) — and naming it would fail the SQL.
+        # Nor is the table's own name (a merge's From table column): every
+        # row has it, so counting it would make every row one that had
+        # something to read.
+        label = (timeparse.table_label_input(d["op_id"], d["input_column"], d.get("params")) or "").lower()
+        refs = [self._input_ref(src, c, alias) for c in inputs
+                if self._find_column(src, c) is not None and c.lower() != label]
+        if not refs:
+            return "0"
+        if len(inputs) == 1:
             return f"({refs[0]} IS NOT NULL AND {refs[0]} <> '')"
         # TRIM's default strips spaces only; the op's blank is Python's
         # str.strip(), so name the whitespace explicitly.
         return "(" + " OR ".join(f"({r} IS NOT NULL AND TRIM({r}, ' \t\r\n') <> '')" for r in refs) + ")"
 
-    def unparsed_where_fragment(self, def_id: int) -> str:
+    def unparsed_where_fragment(self, def_id: int, source_id: int | None = None) -> str:
         """An advanced-filter fragment selecting exactly the rows that
         failed to parse, so "12 failures" is one click from "show me
         which 12". Built here rather than in the frontend because it has
-        to quote two analyst-named columns into SQL (invariant #5)."""
+        to quote two analyst-named columns into SQL (invariant #5).
+
+        `source_id` is the table the filter goes on: the column's own, or
+        a merge over it (whose column carries the first member's id). It
+        matters because a column made on a merge can read a column one
+        member lacks (_input_ref): the merge has every input, but on that
+        member's own table naming the missing one is "no such column", so
+        there it is left out — it is empty on every row anyway.
+
+        Refused on a merge where the column is on only some tables and a
+        table without it has one of its inputs: the fragment would match
+        that table's rows too (no column of its own, so empty, beside an
+        input with something in it), and nothing a filter can say tells
+        the merge's tables apart. Open a table that has the column."""
         d = self.get_derived_column(def_id)
+        scope = self._derived_scope(def_id, source_id)   # KeyError for a table the column isn't on
+        on = self._source_lite(source_id if source_id is not None else d["source_id"])
         inputs = timeparse.op_inputs(d["op_id"], d["input_column"], d.get("params"))
+        if on.get("is_merge"):
+            self._check_unparsed_on_merge(on, scope, inputs)
+        held = [c for c in inputs if self._find_column(on, c) is not None]
+        if not held:
+            return f"{q(d['name'])} IS NULL AND 1 = 0"
         if len(inputs) == 1:
-            return f"{q(d['name'])} IS NULL AND {q(d['input_column'])} <> ''"
-        had = " OR ".join(f"TRIM(COALESCE({q(c)}, ''), ' \t\r\n') <> ''" for c in inputs)
+            return f"{q(d['name'])} IS NULL AND {q(held[0])} <> ''"
+        had = " OR ".join(f"TRIM(COALESCE({q(c)}, ''), ' \t\r\n') <> ''" for c in held)
         return f"{q(d['name'])} IS NULL AND ({had})"
+
+    def _check_unparsed_on_merge(self, merge_src: dict, scope: list[dict], inputs: list[str]) -> None:
+        """unparsed_where_fragment's refusal on a merge: a table of it
+        without the column (scope is the tables with it) that has one of
+        the column's inputs would match the fragment on rows that have
+        nothing to do with it."""
+        holders = {d["source_id"] for d in scope}
+        entries = [e for e in (self._find_column(merge_src, c) for c in inputs) if e is not None]
+        members = self._resolve_members(merge_src["id"])
+        if not any(m["source_id"] not in holders and any(_member_column(m["src"], e) is not None
+                                                          for e in entries)
+                   for m in members):
+            return
+        names = [m["src"].get("nickname") or m["src"]["name"] for m in members if m["source_id"] in holders]
+        which = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1]
+        raise ValueError(f"{scope[0]['name']!r} is in only some of this merge's tables, so its unparsed "
+                         f"rows can't be picked out here. Open {which} to see them.")
 
     DETECT_SAMPLE = 200
 
@@ -9804,24 +11302,36 @@ class Store:
             return [r[0] for r in ro.execute(f"SELECT v FROM ({union}) LIMIT ?", (want,))]
 
     def _derive_preview_member(self, merge_id: int, columns: list[str]) -> int:
-        """The member a derive preview on a merge samples: its first. A
-        column only some members have can't be derived on the merge —
-        add_derived_column refuses it, member by member — so the preview
-        refuses it the same way, rather than as an unknown column."""
-        members = self._resolve_members(merge_id)
-        for m in members:
-            for col in columns:
-                if self._find_column(m["src"], col) is None:
-                    raise ValueError(f"Member table {m['src']['name']!r} has no column {col!r}")
-        return members[0]["source_id"]
+        """The member a one-column derive preview on a merge samples: the
+        first that has the column. A column only some members have is
+        derived on the merge like any other (add_derived_column: the
+        members without it read it as empty), so the preview reads it
+        where it is rather than refusing it or sampling a member that
+        would only offer blanks. The merge's "From table" label is refused
+        as add_derived_column refuses it for an op that reads one column."""
+        merge_src = self._source_lite(merge_id)
+        for col in columns:
+            if self._find_column(merge_src, col) is None:
+                raise KeyError(col)   # as an unknown column on a table is
+        self._check_merge_derive_inputs(merge_src, columns)
+        for m in self._resolve_members(merge_id):
+            if all(self._find_column(m["src"], col) is not None for col in columns):
+                return m["source_id"]
+        raise KeyError(columns[0])
 
-    def detect_timestamp_format(self, source_id: int, column: str) -> list[dict]:
+    def detect_timestamp_format(self, source_id: int, column: str,
+                                custom_formats: list[dict] | None = None) -> list[dict]:
         """Which operations can read this column, best first. Same
         sample-and-round-trip shape preview_sqlite_tables uses to pre-check
         likely WebKit columns: try every parser against real values and
         rank by how many it reads. Ambiguous numeric ranges (Mac absolute
         vs unix seconds) legitimately return several — the caller's preview
-        of actual converted values is what settles it."""
+        of actual converted values is what settles it.
+
+        `custom_formats` are the analyst's saved patterns
+        (workspace.TimestampFormats, passed in by the route: the store
+        does not read workspace/), ranked with the rest by
+        timeparse.detect."""
         if source_id < 0:  # a merge samples its first (canonical) member
             source_id = self._derive_preview_member(source_id, [column])
         src = self._source_lite(source_id)
@@ -9829,11 +11339,12 @@ class Store:
             raise KeyError(column)
         samples = self._sample_column(src, column)
         out = []
-        for r in timeparse.detect(samples):
+        for r in timeparse.detect(samples, custom_formats):
             out.append({**r, "preview": self._preview_rows(samples[:10], r["op_id"], r["params"])})
         return out
 
-    def detect_source_suggestions(self, source_id: int, min_confidence: float = 0.9) -> list[dict]:
+    def detect_source_suggestions(self, source_id: int, min_confidence: float = 0.9,
+                                  custom_formats: list[dict] | None = None) -> list[dict]:
         """Columns that look like timestamps the app can't already read —
         the basis for the post-import "this looks like a Unix epoch, want a
         datetime column?" hint. Columns already typed `datetime` at ingest
@@ -9847,20 +11358,29 @@ class Store:
             return []
         # Nothing to suggest for a column the analyst has already converted.
         converted = {d["input_column"].lower() for d in self.list_derived_columns(source_id)}
+        cols = self._base_cols(src)
+        # Nor for the stamp a reader kept "as logged" beside the datetime it
+        # already made of it (a secure log's, esxi_logs', IIS NCSA's): the
+        # hint would offer a second Timestamp, dated by the derived op's own
+        # year rule rather than the one the reader recorded.
+        typed = any(c["type"] == "datetime" for c in cols)
         out = []
-        for c in self._base_cols(src):
+        for c in cols:
             if c["type"] == "datetime" or c["name"].lower() in converted:
+                continue
+            if typed and c["name"].lower().endswith("(as logged)"):
                 continue
             samples = self._sample_column(src, c["name"])
             if not samples:
                 continue
-            ranked = timeparse.detect(samples)
+            ranked = timeparse.detect(samples, custom_formats)
             if ranked and ranked[0]["confidence"] >= min_confidence:
                 best = ranked[0]
                 out.append({
                     "column": c["name"], "op_id": best["op_id"], "label": best["label"],
                     "confidence": best["confidence"], "params": best["params"],
                     "preview": self._preview_rows(samples[:5], best["op_id"], best["params"]),
+                    **({"format_id": best["format_id"]} if "format_id" in best else {}),
                 })
         return out
 
@@ -9912,7 +11432,7 @@ class Store:
         params = timeparse.validate_params(op_id, params)
         if view_id and not op["multi_input"]:
             if source_id < 0:
-                self._derive_preview_member(source_id, [column])   # refuses a partial column
+                self._derive_preview_member(source_id, [column])   # refuses the From table label
             samples = self._sample_column_in_view(view_id, column)
             return self._derived_preview_from(samples, op_id, params, limit, scope="view")
         # A multi-input operation reads several columns of the SAME row, so
@@ -9925,23 +11445,28 @@ class Store:
         # view" over rows the analyst filtered away, and a field in the
         # payload closes that while a new read path is a feature. So the
         # answer here is the table's, and it says "table".
+        if source_id < 0 and op["multi_input"]:
+            return self._preview_multi_on_merge(source_id, column, op_id, params, limit)
         if source_id < 0:
-            # Preview against the first member — representative, and the
-            # only side with a real table to sample.
-            source_id = self._derive_preview_member(
-                source_id, timeparse.op_inputs(op_id, column, params) if op["multi_input"] else [column])
+            # Preview against the first member that has the column —
+            # representative, and the only side with a real table to sample.
+            source_id = self._derive_preview_member(source_id, [column])
         src = self._source_lite(source_id)
-        if self._find_column(src, column) is None:
+        params = self._settle_table_label(op_id, column, params)
+        # The input a member's definition reads as its own name (made on a
+        # merge, previewed from Re-derive on the member's own table).
+        label = (timeparse.table_label_input(op_id, column, params) or "").lower()
+        if self._find_column(src, column) is None and column.lower() != label:
             raise KeyError(column)
         if op["multi_input"]:
             inputs = timeparse.op_inputs(op_id, column, params)
             for other in inputs[1:]:
-                if self._find_column(src, other) is None:
+                if self._find_column(src, other) is None and other.lower() != label:
                     raise KeyError(other)
-            state: dict = {"inputs": list(inputs)}   # see backfill_derived_columns
+            state = self._multi_input_state(src, inputs)   # see backfill_derived_columns
             if op.get("prepare"):
                 op["prepare"](self, params, state)
-            sel = ", ".join(self._col_ref(src, c) for c in inputs)
+            sel = ", ".join(self._input_ref(src, c, label=label or None) for c in inputs)
             with self._reader() as ro:
                 rows = ro.execute(
                     f"SELECT {sel} FROM {self._from_clause(src)} LIMIT ?", (limit,),
@@ -9957,6 +11482,57 @@ class Store:
                     "scope": "table"}
         return self._derived_preview_from(self._sample_column(src, column), op_id, params, limit,
                                           scope="table")
+
+    def _preview_multi_on_merge(self, merge_id: int, column: str, op_id: str, params: dict,
+                                limit: int) -> dict:
+        """preview_derived for an operation that reads several columns of a
+        row, on a merge: rows from EVERY member that holds any of the
+        inputs, the budget split between them, each read the way its
+        backfill will read it (_input_ref: a column it lacks is NULL).
+
+        It used to read the first member alone, which was representative
+        while every member had to hold every input. They no longer do, and
+        a coalesce of EvtxECmd's TimeCreated with MFTECmd's Created0x10 —
+        each on one table only — previewed against the first table showed
+        the first column on every row and never the second, which is the
+        half of the answer the analyst is checking. A member with none of
+        the inputs is skipped: every row of it is blank, and its share is
+        better spent on the members that answer. Same scope as before,
+        "table", for the reason preview_derived gives."""
+        merge_src = self._source_lite(merge_id)
+        inputs = timeparse.op_inputs(op_id, column, params)
+        for col in inputs:
+            if self._find_column(merge_src, col) is None:
+                raise KeyError(col)
+        # The From table column, when the op reads one, is each member's
+        # name (_merge_derive_params), and every member has one of those.
+        params = timeparse.validate_params(op_id, self._merge_derive_params(merge_src, op_id, column, params))
+        label = timeparse.table_label_input(op_id, column, params)
+        op = timeparse.OPERATIONS[op_id]
+        members = [m for m in self._resolve_members(merge_id)
+                   if label is not None or any(self._find_column(m["src"], c) is not None for c in inputs)]
+        per = max(1, limit // max(1, len(members)))
+        # One prepare, then each member's own input types on top of it
+        # (_multi_input_state), as each member's backfill will have them.
+        prepared: dict = {"inputs": list(inputs)}
+        if op.get("prepare"):
+            op["prepare"](self, params, prepared)
+        rows: list = []
+        preview: list = []
+        with self._reader() as ro:
+            for m in members:
+                msrc = m["src"]
+                state = {**prepared, **self._multi_input_state(msrc, inputs)}
+                sel = ", ".join(self._input_ref(msrc, c, label=label) for c in inputs)
+                got = ro.execute(
+                    f"SELECT {sel} FROM {self._from_clause(msrc)} ORDER BY rid LIMIT ?", (per,),
+                ).fetchall()
+                rows.extend(got)
+                preview.extend({"input": r[0], "output": timeparse.parse_multi_or_none(op, list(r), params, state)}
+                               for r in got)
+        failures = sum(1 for r, p in zip(rows, preview)
+                       if p["output"] is None and any(v is not None and str(v).strip() for v in r))
+        return {"preview": preview, "sampled": len(preview), "failures": failures, "scope": "table"}
 
     def _derived_preview_from(self, samples: list, op_id: str, params: dict, limit: int,
                               scope: str) -> dict:
@@ -10065,15 +11641,17 @@ class Store:
         lock before it has a handle to mint."""
         src = self._source_lite(source_id)
         colnames = {c["name"]: c["type"] for c in src["columns"]}
-        order = self._compile_order(spec, colnames)
-        # Only non-numeric sort columns: _compile_order emits a plain
-        # `col COLLATE NOCASE` for those, which a background index can
-        # serve; a numeric sort goes through _numeric_expr, a functional
-        # expression a plain index can't match (see
-        # _ensure_sort_index_building).
+        by_time = self._time_sort_columns(src, spec, colnames)
+        order = self._compile_order(spec, colnames, by_time)
+        # Only the sort columns _compile_order emits as a plain
+        # `col COLLATE NOCASE`, which a background index can serve. A
+        # numeric sort goes through _numeric_expr and a timestamp sorted by
+        # time through ts_normalize_sql, functional expressions a plain
+        # index can't match (see _ensure_sort_index_building).
         sort_cols = [
             s.get("column") for s in (spec.get("sort") or [])
             if s.get("column") in colnames and colnames[s.get("column")] != "number"
+            and s.get("column") not in by_time
         ]
         # __line__ asc IS the virtual root's order, so it deliberately does
         # NOT count as a sort (keeps the no-materialize fast path); only the
@@ -10089,6 +11667,9 @@ class Store:
         # the first by Line (a merge: by member, then Line). Applied here
         # rather than in _compile_where because a merge's duplicates can
         # sit in different members, which no per-member WHERE can see.
+        # The tag filter comes after it, against the rows it kept, so
+        # _compile_where leaves it out (`tags=not dedupe`) and the dedupe
+        # branches below add it back (_compile_tag_filter says why).
         dedupe = self._dedupe_columns(spec, colnames)
 
         cache_key = None
@@ -10111,7 +11692,8 @@ class Store:
                 for m, read_src, scan_from in reads:
                     msrc = m["src"]
                     where, p = self._compile_where(m["source_id"], read_src, spec, colnames,
-                                                   scan_from=scan_from, contains_found=found)
+                                                   scan_from=scan_from, contains_found=found,
+                                                   tags=not dedupe)
                     for col in sort_cols:
                         self._ensure_sort_index_building(
                             m["source_id"], col,
@@ -10149,10 +11731,16 @@ class Store:
                                    for i, (mid, rest) in enumerate(parts))
                 keep = (f"SELECT MIN({rank}) AS {rank}, {sid_col}, rid{''.join(f', {q(c)}' for c in need)} "
                         f"FROM ({ranked}) GROUP BY {self._dedupe_key(dedupe)}")
+                # The tag filter, on the rows kept: they come from every
+                # member, so it is keyed on each row's own member id.
+                tagged, tag_params = self._compile_tag_filter(spec, row=(f"kept.{sid_col}", "kept.rid"))
+                params.extend(tag_params)
                 # The rank last: rows tying on every key and on rid keep
                 # member order, as the other two shapes keep it — the
                 # GROUP BY hands them over in key order, not union order.
-                select = f"SELECT {sid_col}, rid FROM ({keep}) {order}, {rank}"
+                select = (f"SELECT {sid_col}, rid FROM ({keep}) AS kept"
+                          + (f" WHERE {tagged}" if tagged else "")
+                          + f" {order}, {rank}")
             elif filtered:
                 # Filtered: one sort over what the members matched, as
                 # before. The compound's own ORDER BY (below) would have
@@ -10171,7 +11759,7 @@ class Store:
                 # rule), so the INSERT still assigns pos in sorted order.
                 # With no sort keys (rid order, or the Line column) the
                 # compound is already (member id, rid) and goes in as is.
-                keys, merge_order = self._compile_merge_order(spec, colnames)
+                keys, merge_order = self._compile_merge_order(spec, colnames, by_time)
                 union_sql = union("".join(f", {k}" for k in keys))
                 select = (f"SELECT {sid_col}, rid FROM ({union_sql} {merge_order})" if keys
                           else f"{union_sql} {merge_order}")
@@ -10189,7 +11777,8 @@ class Store:
                              tuple((m["source_id"], m["src"]["row_count"]) for m, _, _ in reads))
         else:
             table = src["table_name"]
-            where, params = self._compile_where(source_id, src, spec, colnames, scan_from=q(table))
+            where, params = self._compile_where(source_id, src, spec, colnames, scan_from=q(table),
+                                                tags=not dedupe)
             derived_names = {c["name"] for c in src["columns"] if c.get("derived")}
             for col in sort_cols:
                 # A derived column's values live in the sidecar, so its sort
@@ -10204,13 +11793,15 @@ class Store:
             if dedupe:
                 # The filters run once, inside the GROUP BY that picks the
                 # lowest rid of each set; the outer read only looks those
-                # rids up and sorts them.
+                # rids up, tests the tag filter on them and sorts them.
                 keep = (f"SELECT MIN(rid) FROM {self._from_clause(src)}"
                         + (f" WHERE {where}" if where else "")
                         + f" GROUP BY {self._dedupe_key(dedupe)}")
+                tagged, tag_params = self._compile_tag_filter(spec, source_id)
+                params.extend(tag_params)
                 sql = (f"INSERT INTO v.{q(vid)}(source_id, rid) "
                        f"SELECT {int(source_id)}, rid FROM {self._from_clause(src)} "
-                       f"WHERE rid IN ({keep}) {order}")
+                       f"WHERE rid IN ({keep})" + (f" AND {tagged}" if tagged else "") + f" {order}")
             else:
                 sql = (
                     f"INSERT INTO v.{q(vid)}(source_id, rid) "
@@ -10731,6 +12322,17 @@ class Store:
         splits its bars by (timeline_overview). `per_source` in the result
         counts the lines from each table, for the strip's table chips.
 
+        `tagged_tables` is every real table's tagged row count (any tag,
+        switched off or not), read in the same pass that picks the tables
+        this build unions. The tab lists its tables from it (the strip's
+        table chips, "N of M tables", the empty state's reason) rather
+        than from the page's own source list, whose counts are only as new
+        as the last time it was fetched: a table first tagged after that
+        (a hotkey in the grid, a popout, the SQL pane, a watchlist
+        auto-tag) put its lines on the Timeline with no chip to switch it
+        off, so switching every listed table off still left its findings
+        showing.
+
         A source whose body would join more columns than SQLite's expression
         depth allows (_fit_body_cols — 495 at the default limit) keeps only
         the first that many, in body order, rather than failing. Each one
@@ -10754,9 +12356,12 @@ class Store:
         skip = {int(x) for x in exclude_sources or ()}
         if context is not None and (len(context) != 2 or not all(isinstance(x, str) and x for x in context)):
             raise ValueError("context must be [start, end]")
+        tagged_tables: dict[int, int] = {}
         for src in self.list_sources():
             source_id = src["id"]
             tagged = bool(src["tagged_row_count"])
+            if tagged:
+                tagged_tables[source_id] = src["tagged_row_count"]
             if source_id in skip or not (tagged or context) or src.get("error") or not src.get("columns"):
                 continue
             p = self._timeline_parts(src, configs.get(source_id, {}))
@@ -10866,7 +12471,7 @@ class Store:
                             "configs": configs, "rows_table": rows_table,
                             "tables": [rows_table] if rows_table else []}
         return {"view_id": vid, "row_count": n, "rows": rows, "body_trimmed": body_trimmed,
-                "per_source": per_source, "context_rows": context_rows}
+                "per_source": per_source, "context_rows": context_rows, "tagged_tables": tagged_tables}
 
     # The fewest lines in a row that fold into one.
     TIMELINE_FOLD_MIN = 3
@@ -10999,6 +12604,76 @@ class Store:
                 odd = ro.execute(
                     f"SELECT 1 FROM {q(src['table_name'])} WHERE {ref} IS NOT NULL AND {ref} != '' "
                     f"AND NOT ({ref} GLOB ?) LIMIT 1", (self._DATE_LED_GLOB,)).fetchone()
+            cache[key] = odd is None
+        return cache[key]
+
+    # Rows read from each end of a table by _text_sorts_by_time.
+    _TIME_SORT_SAMPLE = 256
+    # A one-digit hour after the date ("2026-06-23 9:05:00"): a digit with
+    # a non-digit before it and a colon after. As text, "9:05" sorts after
+    # "10:00" of the same day.
+    _ONE_DIGIT_HOUR_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*[^0-9][0-9]:[0-9][0-9]*"
+
+    def _time_sort_columns(self, src: dict, spec: dict, colnames: dict) -> frozenset[str]:
+        """The datetime columns in `spec`'s sort that must sort by time
+        rather than by their text (_sort_keys), because some table they
+        are read from stores them in a shape whose text order is not time
+        order: a US date, a month name. "11/3/2026" sorted as text lands
+        before "12/1/2025", which is what a recognized timestamp column
+        did before this, however its display format was set.
+
+        A derived datetime column is canonical ISO by construction
+        (timeparse), so it never needs it. On a merge each member is
+        judged on its own copy of the column, and one member that needs
+        it sorts the whole merge by time, since a single ORDER BY orders
+        every member's rows against each other."""
+        wanted = [s.get("column") for s in (spec.get("sort") or [])
+                  if colnames.get(s.get("column")) == "datetime"
+                  and not self._is_derived(src, s.get("column"))]
+        if not wanted:
+            return frozenset()
+        if not src.get("is_merge"):
+            return frozenset(c for c in wanted if not self._text_sorts_by_time(src, c))
+        by_col = {c["name"]: c for c in src["columns"]}
+        out = set()
+        for m in self._resolve_members(src["id"]):
+            msrc, keys = m["src"], _member_keys(m["src"])
+            for col in wanted:
+                own = _member_column(msrc, by_col[col], keys)
+                if (col not in out and own is not None and not self._is_derived(msrc, own)
+                        and not self._text_sorts_by_time(msrc, own)):
+                    out.add(col)
+        return frozenset(out)
+
+    def _text_sorts_by_time(self, src: dict, column: str) -> bool:
+        """Whether a real table's datetime column holds text that already
+        sorts in time order: every value starts with a YYYY-MM-DD date
+        (_DATE_LED_GLOB), the ISO shape EvtxECmd, MFTECmd and most tools
+        write. Those keep sorting as text, which the COLLATE NOCASE index
+        the first datetime column gets at import serves, so the common
+        case costs nothing new. A date-led value with a one-digit hour
+        (_ONE_DIGIT_HOUR_GLOB) does not count: its text order puts 9 AM
+        after 10 AM.
+
+        Judged on the first and last _TIME_SORT_SAMPLE rows rather than
+        every row, so the answer costs two short reads by rid instead of a
+        scan of a column that may have millions of values (the column's
+        datetime type was itself inferred from a sample at import). Both
+        ends, so a file built by appending one export to another is still
+        caught. A column that holds ISO at both ends and a US date in the
+        middle sorts as text, as every datetime column did before. Cached
+        per table and column for the Store's life, as _column_is_date_led
+        is: a source table's values never change after import."""
+        key = (src["id"], column)
+        cache = self._text_sorts_by_time_cache
+        if key not in cache:
+            ref, table, n = q(column), q(src["table_name"]), self._TIME_SORT_SAMPLE
+            with self._reader() as ro:
+                odd = ro.execute(
+                    f"SELECT 1 FROM (SELECT * FROM (SELECT {ref} AS v FROM {table} ORDER BY rid LIMIT {n}) "
+                    f"UNION ALL SELECT * FROM (SELECT {ref} AS v FROM {table} ORDER BY rid DESC LIMIT {n})) "
+                    f"WHERE v IS NOT NULL AND v != '' AND (NOT (v GLOB ?) OR v GLOB ?) LIMIT 1",
+                    (self._DATE_LED_GLOB, self._ONE_DIGIT_HOUR_GLOB)).fetchone()
             cache[key] = odd is None
         return cache[key]
 
@@ -11541,6 +13216,12 @@ class Store:
                 )
             elif colnames[column] == "number":
                 order_sql = f"{_numeric_expr('val')} {dir_sql}"
+            elif (colnames[column] == "datetime" and not is_datetime
+                  and self._time_sort_columns(src, {"sort": [{"column": column}]}, colnames)):
+                # Stored values (not day buckets) in a shape whose text is
+                # not time order: in time order, as the grid sorts them
+                # (_sort_keys) — "Copy unique values" promises it.
+                order_sql = f"{ts_normalize_sql('val')} {dir_sql}, val COLLATE NOCASE {dir_sql}"
             else:
                 order_sql = f"val COLLATE NOCASE {dir_sql}"
         else:
@@ -12790,7 +14471,8 @@ class Store:
 
     def _compile_where(self, source_id, src, spec, colnames, *,
                        scan_from: str | None = None,
-                       contains_found: dict[int, tuple[str, list] | None] | None = None) -> tuple[str, list]:
+                       contains_found: dict[int, tuple[str, list] | None] | None = None,
+                       tags: bool = True) -> tuple[str, list]:
         """`scan_from`: the FROM text this WHERE will read the rows through,
         passed by build_view alone. With it, a Contains search the index
         can't narrow is answered here, by a parallel scan, and compiles to
@@ -12800,7 +14482,12 @@ class Store:
         `contains_found`: that parallel scan's answers already in hand, by
         source id — a merge scans every member's share in one pool before
         compiling any of them (_merge_contains_found). A member it holds
-        None for (its scan gave up) compiles to the scan itself."""
+        None for (its scan gave up) compiles to the scan itself.
+
+        `tags=False` leaves the tag filter out, for a caller that applies
+        it itself, later: with Hide duplicate rows on, build_view and
+        spec_sql test it against the rows the dedupe kept
+        (_compile_tag_filter says why)."""
         clauses: list[str] = []
         params: list[Any] = []
 
@@ -12865,55 +14552,11 @@ class Store:
             clauses.append(clause)
             params.extend(p)
 
-        # The tag filter is a UNION of whatever it names: any of these tags,
-        # or untagged, or both. OR rather than AND because that is what the
-        # ribbon's chips mean — ticking Malware and Lateral movement asks
-        # for rows carrying either, the way ticking two values in the value
-        # picker does. (An intersection is expressible in the filter
-        # builder, which is where a query that needs one belongs.)
-        #
-        # It used to compare the whole list against ["__any__"] and
-        # ["__none__"] as exact matches, so a list holding a sentinel
-        # alongside ids fell through to the ids branch and dropped the
-        # sentinel silently. Each part is compiled on its own now and the
-        # parts are OR'd, which also makes "untagged, plus the ones I
-        # marked" a filter the ribbon can express.
-        #
-        # A "!<id>" entry is a tag filtered OUT (the chip's right-click
-        # menu), and it is the one part that is ANDed rather than OR'd:
-        # "Suspicious, but not the ones I marked Benign" has to drop a row
-        # carrying both, and a union with "not Benign" would bring back
-        # every untagged row instead. Exclusions ride in the same list
-        # rather than a field of their own so that everything that already
-        # carries, stashes or clears the tag filter — a table switch, a
-        # background search, Clear filters, a dashboard drill — carries
-        # them too without being told.
-        tag_filter = spec.get("tags") or []
-        excluded = [int(t[1:]) for t in tag_filter
-                    if isinstance(t, str) and t.startswith("!") and t[1:].isdecimal()]
-        if excluded:
-            clauses.append(
-                f"rid NOT IN (SELECT rid FROM row_tags WHERE source_id=? AND tag_id IN ({','.join('?' * len(excluded))}))"
-            )
-            params.append(source_id)
-            params.extend(excluded)
-        if tag_filter:
-            parts: list[str] = []
-            if "__any__" in tag_filter:
-                parts.append("rid IN (SELECT rid FROM row_tags WHERE source_id=?)")
-                params.append(source_id)
-            if "__none__" in tag_filter:
-                parts.append("rid NOT IN (SELECT rid FROM row_tags WHERE source_id=?)")
-                params.append(source_id)
-            ids = [int(t) for t in tag_filter if str(t).isdigit()]
-            if ids:
-                parts.append(
-                    f"rid IN (SELECT rid FROM row_tags WHERE source_id=? AND tag_id IN ({','.join('?' * len(ids))}))"
-                )
-                params.append(source_id)
-                params.extend(ids)
-            if parts:
-                clauses.append("(" + " OR ".join(parts) + ")")
+        if tags:
+            c, p = self._compile_tag_filter(spec, source_id)
+            if c:
+                clauses.append(c)
+                params.extend(p)
 
         time_range = spec.get("time_range")
         if time_range and time_range.get("enabled") and (time_range.get("start") or time_range.get("end")):
@@ -12975,6 +14618,87 @@ class Store:
         return " AND ".join(clauses), params
 
     @staticmethod
+    def _compile_tag_filter(spec, source_id: int | None = None, *,
+                            row: tuple[str, str] | None = None) -> tuple[str, list]:
+        """The tag filter (`spec.tags`, the ribbon's chips) as one WHERE
+        clause, "" when there is none.
+
+        It is a UNION of whatever it names: any of these tags, or
+        untagged, or both. OR rather than AND because that is what the
+        ribbon's chips mean — ticking Malware and Lateral movement asks
+        for rows carrying either, the way ticking two values in the value
+        picker does. (An intersection is expressible in the filter
+        builder, which is where a query that needs one belongs.)
+
+        It used to compare the whole list against ["__any__"] and
+        ["__none__"] as exact matches, so a list holding a sentinel
+        alongside ids fell through to the ids branch and dropped the
+        sentinel silently. Each part is compiled on its own now and the
+        parts are OR'd, which also makes "untagged, plus the ones I
+        marked" a filter the ribbon can express.
+
+        A "!<id>" entry is a tag filtered OUT (the chip's right-click
+        menu), and it is the one part that is ANDed rather than OR'd:
+        "Suspicious, but not the ones I marked Benign" has to drop a row
+        carrying both, and a union with "not Benign" would bring back
+        every untagged row instead. Exclusions ride in the same list
+        rather than a field of their own so that everything that already
+        carries, stashes or clears the tag filter — a table switch, a
+        background search, Clear filters, a dashboard drill — carries
+        them too without being told.
+
+        Two shapes of the same test. By default, one source's rows:
+        `rid [NOT] IN (SELECT rid FROM row_tags WHERE source_id=?)`, an
+        uncorrelated list SQLite builds once. With `row` — the (source
+        id, rid) column references of rows from more than one source,
+        which is what a merge's dedupe hands back — a correlated
+        `[NOT] EXISTS` keyed on row_tags' primary key, since the rows no
+        longer share one source id to bind.
+
+        Why it is its own function: Hide duplicate rows applies it AFTER
+        the dedupe, to the row each set kept, not before it with the other
+        filters. Tags are not data — the analyst puts them on the row the
+        grid shows, which is the kept one, and the hidden copies stay as
+        they were. Tested before the dedupe, "No tags" (or a tag filtered
+        out) dropped the tagged row that was kept, and the untagged copy
+        under it became the first of its set and came back: tagging an
+        event and filtering to what is left showed that event again. After
+        the dedupe, a tag filter only ever narrows the deduplicated rows,
+        and agrees with the ribbon's counts, which are the view's."""
+        tag_filter = spec.get("tags") or []
+        if not tag_filter:
+            return "", []
+        params: list[Any] = []
+
+        def has(ids: list[int] | None, negate: bool) -> str:
+            only = f" AND {'rt.' if row else ''}tag_id IN ({','.join('?' * len(ids))})" if ids else ""
+            if row:
+                sid_ref, rid_ref = row
+                params.extend(ids or [])
+                return (f"{'NOT ' if negate else ''}EXISTS (SELECT 1 FROM row_tags rt "
+                        f"WHERE rt.source_id = {sid_ref} AND rt.rid = {rid_ref}{only})")
+            params.append(source_id)
+            params.extend(ids or [])
+            return f"rid {'NOT IN' if negate else 'IN'} (SELECT rid FROM row_tags WHERE source_id=?{only})"
+
+        clauses: list[str] = []
+        excluded = [int(t[1:]) for t in tag_filter
+                    if isinstance(t, str) and t.startswith("!") and t[1:].isdecimal()]
+        if excluded:
+            clauses.append(has(excluded, negate=True))
+        parts: list[str] = []
+        if "__any__" in tag_filter:
+            parts.append(has(None, negate=False))
+        if "__none__" in tag_filter:
+            parts.append(has(None, negate=True))
+        ids = [int(t) for t in tag_filter if str(t).isdigit()]
+        if ids:
+            parts.append(has(ids, negate=False))
+        if parts:
+            clauses.append("(" + " OR ".join(parts) + ")")
+        return " AND ".join(clauses), params
+
+    @staticmethod
     def _member_id_alias(colnames) -> str:
         """What a merge's UNION calls the member id it projects beside the
         data columns: `source_id`, unless the file has a column of that
@@ -13033,7 +14757,26 @@ class Store:
     DEDUPE_MEMBER_STRIDE = 1 << 40
 
     @staticmethod
-    def _compile_order(spec, colnames) -> str:
+    def _sort_keys(col: str, colnames: dict, by_time: frozenset | set = frozenset()) -> list[str]:
+        """The ORDER BY keys one sort column becomes, before its direction.
+
+        A number sorts through _numeric_expr. A timestamp in `by_time`
+        (_time_sort_columns: one whose stored text is not in time order,
+        such as "11/3/2026 9:05:00 PM") sorts by its normalized
+        "YYYY-MM-DD HH:MM:SS" first, then by its raw text, which orders the
+        rows that share a second by their fraction ("…:00.25 PM" before
+        "…:00.5 PM") and the values that don't parse among themselves.
+        Those have no normalized value, so they sort to one edge, as a
+        number column's non-numbers do. Everything else, ISO timestamps
+        included, sorts as text, which a COLLATE NOCASE index can serve."""
+        if colnames[col] == "number":
+            return [_numeric_expr(q(col))]
+        if col in by_time:
+            return [ts_normalize_sql(q(col)), f"{q(col)} COLLATE NOCASE"]
+        return [f"{q(col)} COLLATE NOCASE"]
+
+    @staticmethod
+    def _compile_order(spec, colnames, by_time: frozenset | set = frozenset()) -> str:
         sort = spec.get("sort") or []
         parts = []
         for s in sort:
@@ -13048,15 +14791,12 @@ class Store:
                 continue
             if col not in colnames:
                 continue
-            if colnames[col] == "number":
-                parts.append(f"{_numeric_expr(q(col))} {direction}")
-            else:
-                parts.append(f"{q(col)} COLLATE NOCASE {direction}")
+            parts += [f"{k} {direction}" for k in Store._sort_keys(col, colnames, by_time)]
         parts.append("rid ASC")
         return "ORDER BY " + ", ".join(parts)
 
     @staticmethod
-    def _compile_merge_order(spec, colnames) -> tuple[list[str], str]:
+    def _compile_merge_order(spec, colnames, by_time: frozenset | set = frozenset()) -> tuple[list[str], str]:
         """_compile_order for a merge's UNION ALL, which build_view sorts as
         a compound rather than as a subquery (see the comment there).
         Returns the sort keys each member SELECTs after `<member id>, rid`,
@@ -13075,8 +14815,9 @@ class Store:
                 continue
             if col not in colnames:
                 continue
-            keys.append(_numeric_expr(q(col)) if colnames[col] == "number" else f"{q(col)} COLLATE NOCASE")
-            terms.append(f"{len(keys) + 2} {direction}")
+            for k in Store._sort_keys(col, colnames, by_time):
+                keys.append(k)
+                terms.append(f"{len(keys) + 2} {direction}")
         terms += ["2 ASC", "1 ASC"]
         return keys, "ORDER BY " + ", ".join(terms)
 
@@ -13157,7 +14898,8 @@ class Store:
         joining now."""
         src = self._source_lite(source_id)
         colnames = {c["name"]: c["type"] for c in src["columns"]}
-        order = self._compile_order(spec, colnames)
+        by_time = self._time_sort_columns(src, spec, colnames)
+        order = self._compile_order(spec, colnames, by_time)
         dedupe = self._dedupe_columns(spec, colnames)
         if src.get("is_merge"):
             for frag in self._raw_fragments(spec.get("filter_tree")):
@@ -13172,7 +14914,8 @@ class Store:
             with self._build_batch():
                 for i, m in enumerate(self._resolve_members(source_id)):
                     msrc = m["src"]
-                    where, p = self._compile_where(m["source_id"], self._member_read_src(src, msrc), spec, colnames)
+                    where, p = self._compile_where(m["source_id"], self._member_read_src(src, msrc), spec, colnames,
+                                                   tags=not dedupe)
                     # The pane's own src_<id> name, projected when the member
                     # doesn't carry the merge's columns as-is — run_sql's shadow
                     # view supplies any derived columns the projection names.
@@ -13188,19 +14931,32 @@ class Store:
                     params.extend(p)
             sql = union_all(branches, "\nUNION ALL\n")
             if dedupe:
+                tagged, tag_params = self._compile_tag_filter(spec, row=(f"kept.{sid_col}", "kept.rid"))
+                params.extend(tag_params)
                 sql = (f"SELECT {sid_col}, rid, {collist} FROM (\n"
                        f"SELECT MIN({rank}) AS {rank}, {sid_col}, rid, {collist} FROM (\n{sql}\n)\n"
-                       f"GROUP BY {self._dedupe_key(dedupe)}\n)")
+                       f"GROUP BY {self._dedupe_key(dedupe)}\n) AS kept"
+                       + (f"\nWHERE {tagged}" if tagged else ""))
+            elif any(colnames.get(x.get("column")) == "number" or x.get("column") in by_time
+                     for x in spec.get("sort") or []):
+                # A compound's ORDER BY may only name its own columns, and
+                # a number or a timestamp sorted by time sorts by an
+                # expression (_sort_keys): "1st ORDER BY term does not
+                # match any column". Sorting the union from outside lets it.
+                sql = f"SELECT * FROM (\n{sql}\n)"
             sql += f"\n{order}" + (f", {rank}" if dedupe else "")
         else:
-            where, params = self._compile_where(source_id, src, spec, colnames)
+            where, params = self._compile_where(source_id, src, spec, colnames, tags=not dedupe)
             collist = ", ".join(q(c) for c in colnames)
             table = q(src["table_name"])
             sql = f"SELECT rid, {collist}\nFROM {table}"
             if dedupe:
+                tagged, tag_params = self._compile_tag_filter(spec, source_id)
+                params.extend(tag_params)
                 sql += (f"\nWHERE rid IN (\n  SELECT MIN(rid) FROM {table}"
                         + (f" WHERE {where}" if where else "")
-                        + f"\n  GROUP BY {self._dedupe_key(dedupe)}\n)")
+                        + f"\n  GROUP BY {self._dedupe_key(dedupe)}\n)"
+                        + (f"\nAND {tagged}" if tagged else ""))
             elif where:
                 sql += f"\nWHERE {where}"
             sql += f"\n{order}"
@@ -13785,7 +15541,8 @@ class Store:
         r = tied[hit["rid"]]
         return {"rid": r["rid"], "pos": hit["pos"], "ts": r["ts"], "d": r["d"]}
 
-    def column_values(self, source_id: int, column: str, limit: int = 200) -> list[dict]:
+    def column_values(self, source_id: int, column: str, limit: int = 200,
+                      spec: dict | None = None) -> list[dict]:
         """Distinct values + counts for one column — the filter box's
         value-picker dropdown.
 
@@ -13799,7 +15556,23 @@ class Store:
         call still runs today's scan, the next open of the dropdown gets the
         index. It's also the same index an equals/in filter on this column
         wants, which is the overwhelmingly likely next action after picking
-        a value out of this list."""
+        a value out of this list.
+
+        `spec` counts only the rows a view spec leaves instead of the whole
+        table — see _column_values_in_spec. A spec that narrows nothing is
+        the whole table, and takes the indexed path below.
+
+        Most common first, ties by value, here and in
+        _column_values_in_spec. `ORDER BY n DESC` alone left equal counts
+        in whatever order the GROUP BY produced them, and that order
+        changes when the index above finishes building (a temp B-tree scan
+        before it, the index's after): the same list opened twice could
+        swap two values, and test_column_values_spec.py::test_the_route,
+        whose two calls can straddle the build, failed on Windows CI."""
+        if spec is not None:
+            narrowed = self._column_values_in_spec(source_id, column, spec, limit)
+            if narrowed is not None:
+                return narrowed
         with self._reader() as ro, self._dropped_view_is_expired():
             src = self._source_lite_on(ro, source_id)
             names = {c["name"] for c in src["columns"]}
@@ -13823,19 +15596,128 @@ class Store:
                     f"SELECT {q(column)} AS val, count(*) AS n "
                     f"FROM {self._member_from(src, m, uses=(column,))} GROUP BY 1" for m in members
                 )
-                sql = f"SELECT val, sum(n) AS n FROM ({union_sql}) GROUP BY 1 ORDER BY n DESC LIMIT ?"
+                sql = f"SELECT val, sum(n) AS n FROM ({union_sql}) GROUP BY 1 ORDER BY n DESC, val LIMIT ?"
             else:
                 union_sql = union_all(
                     f"SELECT {q(column)} AS val FROM {self._member_from(src, m, uses=(column,))}" for m in members
                 )
-                sql = f"SELECT val, count(*) AS n FROM ({union_sql}) GROUP BY 1 ORDER BY n DESC LIMIT ?"
+                sql = f"SELECT val, count(*) AS n FROM ({union_sql}) GROUP BY 1 ORDER BY n DESC, val LIMIT ?"
             rows = ro.execute(sql, (limit,)).fetchall()
         return [{"value": r["val"], "count": r["n"]} for r in rows]
 
-    def column_max_lengths(self, source_id: int, columns: list[str] | None = None) -> dict[str, int]:
+    def _column_values_in_spec(self, source_id: int, column: str, spec: dict,
+                               limit: int) -> list[dict] | None:
+        """column_values over the rows `spec` leaves: what the value picker
+        lists for a column that already has a value selection. The client
+        sends its view's spec less that selection, which is Excel's rule:
+        every OTHER filter narrows a column's drop-down, its own picks do
+        not, so the values it unticked stay listed to tick again. Before
+        this the picker listed the whole table for such a column, so after
+        filtering Host it still offered every User with whole-table counts,
+        and ticking one that Host had already ruled out filtered to nothing.
+
+        Compiled from the same pieces build_view uses, in the same shapes,
+        so it counts the rows the grid would show for `spec`: the column
+        filters and the filter tree, the search box, tags, the timeframe,
+        Hide empty rows (all in _compile_where) and Hide duplicate rows,
+        whose dedupe runs over the filtered rows and has the tag filter
+        after it (_compile_tag_filter says why). Merges are counted per
+        member and summed, as column_values counts them.
+
+        An aggregate, not a second view: build_view keeps one live view per
+        source (backlog item 2), so materialising this one would evict the
+        grid's own view, or a search held in the background. Nothing is
+        written, and it runs on a reader like the other value lists.
+        tests/test_column_values_spec.py holds it to group_summary over a
+        view built from the same spec, for each kind of narrowing.
+
+        None when the spec narrows nothing (no WHERE on any member and no
+        dedupe): that is the whole table, which column_values answers from
+        the column's index."""
+        src = self._source_lite(source_id)
+        colnames = {c["name"]: c["type"] for c in src["columns"]}
+        if column not in colnames:
+            raise KeyError(column)
+        dedupe = self._dedupe_columns(spec, colnames)
+        params: list[Any] = []
+        if src.get("is_merge"):
+            for frag in self._raw_fragments(spec.get("filter_tree")):
+                self.validate_where_fragment(source_id, frag)
+            sid_col = q(self._member_id_alias(colnames))
+            parts = []   # (member id, " FROM ... WHERE ...") per member, as build_view builds them
+            filtered = False
+            with self._build_batch():
+                reads = []
+                for m in self._resolve_members(source_id):
+                    read_src = self._member_read_src(src, m["src"])
+                    reads.append((m, read_src, self._member_from(
+                        src, m, uses=[c["name"] for c in self._base_cols(read_src)])))
+                found = self._merge_contains_found(spec, reads)
+                for m, read_src, scan_from in reads:
+                    where, p = self._compile_where(m["source_id"], read_src, spec, colnames,
+                                                   scan_from=scan_from, contains_found=found,
+                                                   tags=not dedupe)
+                    parts.append((int(m["source_id"]),
+                                  f" FROM {self._member_from(src, m)}" + (f" WHERE {where}" if where else "")))
+                    filtered = filtered or bool(where)
+                    params.extend(p)
+            if not filtered and not dedupe:
+                return None
+            if dedupe:
+                # build_view's merge dedupe: a rank per member (member
+                # order, then rid), one GROUP BY over the union keeping the
+                # lowest rank of each set, and the picked column carried
+                # out of that row by SQLite's bare-column-with-MIN() rule.
+                rank = q(self._free_alias(colnames, "dedupe_rank", self._member_id_alias(colnames)))
+                stride = self.DEDUPE_MEMBER_STRIDE
+                cols = "".join(f", {q(c)}" for c in dict.fromkeys([column, *dedupe]))
+                ranked = union_all(f"SELECT {mid} AS {sid_col}, rid, {i * stride} + rid AS {rank}{cols}{rest}"
+                                   for i, (mid, rest) in enumerate(parts))
+                keep = (f"SELECT MIN({rank}) AS {rank}, {sid_col}, rid{cols} "
+                        f"FROM ({ranked}) GROUP BY {self._dedupe_key(dedupe)}")
+                tagged, tag_params = self._compile_tag_filter(spec, row=(f"kept.{sid_col}", "kept.rid"))
+                params.extend(tag_params)
+                counted = (f"SELECT {q(column)} AS val, count(*) AS n FROM ({keep}) AS kept"
+                           + (f" WHERE {tagged}" if tagged else "") + " GROUP BY 1")
+            else:
+                counted = union_all(f"SELECT {q(column)} AS val, count(*) AS n{rest} GROUP BY 1"
+                                    for _, rest in parts)
+            sql = f"SELECT val, sum(n) AS n FROM ({counted}) GROUP BY 1 ORDER BY n DESC, val LIMIT ?"
+        else:
+            table = src["table_name"]
+            where, params = self._compile_where(source_id, src, spec, colnames, scan_from=q(table),
+                                                tags=not dedupe)
+            if not where and not dedupe:
+                return None
+            frm = self._from_clause(src)
+            if dedupe:
+                keep = (f"SELECT MIN(rid) FROM {frm}" + (f" WHERE {where}" if where else "")
+                        + f" GROUP BY {self._dedupe_key(dedupe)}")
+                tagged, tag_params = self._compile_tag_filter(spec, source_id)
+                params.extend(tag_params)
+                counted = (f"SELECT {q(column)} AS val, count(*) AS n FROM {frm} WHERE rid IN ({keep})"
+                           + (f" AND {tagged}" if tagged else "") + " GROUP BY 1")
+            else:
+                counted = f"SELECT {q(column)} AS val, count(*) AS n FROM {frm} WHERE {where} GROUP BY 1"
+            sql = f"SELECT val, n FROM ({counted}) ORDER BY n DESC, val LIMIT ?"
+        with self._reader() as ro:
+            rows = ro.execute(sql, (*params, limit)).fetchall()
+        return [{"value": r["val"], "count": r["n"]} for r in rows]
+
+    def column_max_lengths(self, source_id: int, columns: list[str] | None = None,
+                           reformatted: list[str] | None = None) -> dict[str, int]:
         """MAX(LENGTH(col)) per column, across all member tables — backs the
         UI's autofit-column-width shortcut. One sequential scan per member
         table, every asked column computed in a single pass.
+
+        `reformatted` names the datetime columns the grid shows in a
+        timestamp format rather than as stored. Each of those reports the
+        longest value that is NOT a timestamp instead (untimed_length_sql;
+        0 when every value is one), since those are the only values such a
+        column still shows as stored — the rest come out at the format's
+        fixed length, and the client adds that. Measured as stored, a
+        column of "6/3/2026 1:02:03" was fitted to 16 characters and the
+        19 of "2026-06-03 01:02:03" lost their seconds to the ellipsis.
 
         `columns` narrows it to the ones being fitted: double-clicking one
         column's edge used to measure every column of the table to answer
@@ -13865,10 +15747,15 @@ class Store:
             if columns is not None:
                 asked = set(columns)
                 cols = [c for c in cols if c in asked]
-            missing = [c for c in cols if c not in known]
+            # Cached per (column, how it was measured): one column can be
+            # asked both ways as the analyst switches its format.
+            untimed = set(reformatted or ())
+            wanted = [(c, c in untimed) for c in cols]
+            missing = [w for w in wanted if w not in known]
             if missing:
                 members = self._resolve_members_on(ro, source_id)
-                sel = ", ".join(f"MAX(LENGTH({q(c)}))" for c in missing)
+                sel = ", ".join(f"MAX({untimed_length_sql(q(c))})" if u else f"MAX(LENGTH({q(c)}))"
+                                for c, u in missing)
                 maxes = [0] * len(missing)
                 for m in members:
                     row = ro.execute(f"SELECT {sel} FROM {self._member_from(src, m)}").fetchone()
@@ -13877,7 +15764,7 @@ class Store:
                             maxes[i] = v
                 known.update(zip(missing, maxes))
                 self._maxlen_cache[source_id] = (key, known)
-        return {c: known[c] for c in cols}
+        return {c: known[w] for c, w in zip(cols, wanted)}
 
     # -------------------------------------------------------------------- tags
 
@@ -16919,19 +18806,31 @@ class Store:
             # function of data the receiving case already has, so importing
             # re-runs the backfill rather than shipping a second copy of
             # every timestamp.
-            "derived_columns": [self._session_derived_def(d)
+            "derived_columns": [self._session_derived_def(d, src)
                                 for d in self.list_derived_columns(source_id)],
         }
 
-    def _session_derived_def(self, d: dict) -> dict:
+    def _session_derived_def(self, d: dict, src: dict | None = None) -> dict:
         """One derived column's definition as a session carries it. A
         lookup's params name its table by THIS case's source id, which means
         nothing in another case — or in this one, once the table is dropped
         and the id reused — so the table's identity travels beside it as
         `lookup_table` (the evidence's fingerprint and name, the keys session
         sources are matched by), and the receiving side resolves that
-        instead (_resolve_session_lookup)."""
+        instead (_resolve_session_lookup).
+
+        A column made on a merge can read a column this table lacks (a
+        merge column only other members have, read here as empty —
+        _input_ref). Those inputs travel as `absent_inputs`, so the load
+        recreates the column reading them the same way; any OTHER missing
+        input is still refused there — a parent column that failed to
+        come back must not leave its child silently empty."""
         out = {k: d[k] for k in ("name", "input_column", "op_id", "params")}
+        if src is not None:
+            missing = [c for c in timeparse.op_inputs(d["op_id"], d["input_column"], d.get("params"))
+                       if self._find_column(src, c) is None]
+            if missing:
+                out["absent_inputs"] = missing
         if d["op_id"] == "lookup":
             try:
                 other = self._source_lite(int((d.get("params") or {}).get("other_source_id")))
@@ -17170,8 +19069,11 @@ class Store:
                     jid = pending_jobs.get(inp.lower())
                     if jid:
                         self.wait_for_ingest_job(jid, timeout=600)
+                absent = d.get("absent_inputs") or []
+                if not isinstance(absent, list) or not all(isinstance(a, str) for a in absent):
+                    raise ValueError("its absent_inputs is not a list of column names")
                 res = self.add_derived_column(source_id, d["name"], d["input_column"],
-                                              d["op_id"], params)
+                                              d["op_id"], params, absent=absent)
                 pending_jobs[d["name"].lower()] = res["job_id"]
                 derived_added += 1
             except (ValueError, KeyError) as e:
@@ -17403,7 +19305,8 @@ class Store:
                 "so there is no file to re-import it from, and this case does not have it or a "
                 "copy of it")
 
-    _SESSION_READERS = ("csv", "text", "json", "sqlite", "xlsx", "plaso", "iis", "kv", "utmp")
+    _SESSION_READERS = ("csv", "text", "json", "sqlite", "xlsx", "plaso", "iis", "kv", "utmp", "bodyfile",
+                        "secure")
 
     def _reimport_session_source(self, s_meta: dict) -> tuple[int | None, str | None]:
         """(source_id, None) after re-importing a session source from its
@@ -17444,7 +19347,7 @@ class Store:
             return None, (f"'{label}' isn't in this case, and it {why}, so Winnow can't re-import it "
                           f"from {path}. Import it yourself, then load the session again.")
         try:
-            have = self._quick_hash(path)
+            have = self._content_hash(path)
         except OSError as e:
             return None, f"Could not re-import '{label}': {e}"
         if not want or have != want:
@@ -17474,6 +19377,10 @@ class Store:
                 rec = self.ingest_kv(path, name=name, column_types=how.get("column_types"))
             elif kind == "utmp":
                 rec = self.ingest_utmp(path, name=name, layout=how.get("layout"))
+            elif kind == "bodyfile":
+                rec = self.ingest_bodyfile(path, name=name)
+            elif kind == "secure":
+                rec = self.ingest_secure(path, name=name, year=how.get("year"))
             else:
                 rec = self.ingest_plaso(path, name=name)
         except Exception as e:
@@ -17490,7 +19397,9 @@ class Store:
         (server._ingest_kind_for_path, minus plugins), for a session saved
         before sources.ingest existed. A SQLite file or workbook holds
         several tables and the old session didn't say which, so those get
-        no guess at all."""
+        no guess at all. A gzipped file is guessed from the name inside
+        it, as every router does (gzipped.routing_name)."""
+        path = gzipped.routing_name(path)
         ext = os.path.splitext(path)[1].lower()
         if ext in SQLITE_IMPORT_EXTENSIONS or ext in XLSX_IMPORT_EXTENSIONS:
             return {}
@@ -17500,6 +19409,11 @@ class Store:
             return {"kind": "iis"}
         if utmpread.log_kind(path):
             return {"kind": "utmp"}
+        if bodyread.name_says(path):
+            return {"kind": "bodyfile"}
+        # Not secureread.name_says: a session that predates sources.ingest
+        # predates the secure log reader too, so its secure or auth.log
+        # was read as text, and text is what reproduces its rows.
         if ext in (".json", ".jsonl", ".ndjson"):
             return {"kind": "json"}
         return {"kind": "csv" if ext in DEFAULT_IMPORT_EXTENSIONS else "text"}
@@ -17687,11 +19601,11 @@ class Store:
                         dd = dict(d)
                         t.db.execute(
                             "INSERT INTO derived_columns(source_id, name, input_column, op_id, "
-                            " params, status, parse_failures, created_at, inferred_type) "
-                            "VALUES (?,?,?,?,?,?,?,?,?)",
+                            " params, status, parse_failures, created_at, inferred_type, subsecond) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?)",
                             (new_id, dd["name"], dd["input_column"], dd["op_id"], dd["params"],
                              dd["status"], dd.get("parse_failures"), dd.get("created_at"),
-                             dd.get("inferred_type")))
+                             dd.get("inferred_type"), dd.get("subsecond")))
                     stats["derived"] = len(dcols)
 
                     t.db.execute("INSERT OR IGNORE INTO open_tabs(source_id) VALUES (?)", (new_id,))

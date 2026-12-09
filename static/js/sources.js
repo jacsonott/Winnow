@@ -3,7 +3,8 @@ in the case.
 
    Split out of the former single static/app.js — see CLAUDE.md. */
 import { recordTabVisit } from './tabhistory.js';
-import { findDefaultLayout, placeUnorderedColumns, renderHead, saveLayout } from './columns.js';
+import { findDefaultLayout, flushLayoutSave, placeUnorderedColumns, renderHead, saveLayout } from './columns.js';
+import { syncColumnDock } from './columndock.js';
 import { $, ROW_H, api, caseUrl, el, nameMap, pageCaseToken, post, toast } from './core.js';
 import { derivedOps, renameColumnIn } from './derived.js';
 import { hideDetailPane, syncRowOpenHint } from './detail.js';
@@ -22,6 +23,7 @@ import { syncSearchExpansion } from './search.js';
 import { openSessionManager } from './session.js';
 import { showGridTab, showSqlTab, showTimelineTab } from './sql.js';
 import { showNotesTab } from './notes.js';
+import { startJobsPoll } from './jobs.js';
 import { paintWatchlistBadge, refreshWatchlistBadge, showWatchlistTab, watchlistBadge } from './watchlist.js';
 import { dashDrag, loadDashboards, renderDashboardsInto, showDashboard } from './dashboard.js';
 import { openCaseSettings } from './settings.js';
@@ -152,6 +154,9 @@ export async function editSourceNickname(s) {
     return false;
   }
   await loadSources();
+  // A Row as JSON column that names its table is recomputed under the new
+  // name (Store._recompute_table_labels); the poll brings it into the grid.
+  startJobsPoll();
   return true;
 }
 
@@ -179,7 +184,7 @@ export async function closeTab(s) {
   try { await post(`/api/source/${s.id}/open`, { open: false }); }
   catch (e) { toast(`Could not close ${sourceLabel(s)}: ${e.message}`, 6000); return; }
   dropViewStateFor(s.id);
-  if (S.sourceId === s.id) S.sourceId = null;
+  if (S.sourceId === s.id) { flushLayoutSave(); S.sourceId = null; }
   await loadSources();
 }
 
@@ -190,6 +195,7 @@ export async function closeAllTabs() {
   try {
     await post('/api/tabs/close_all', {});
     clearViewStateStash();
+    flushLayoutSave();
     S.sourceId = null;
     await loadSources();
   } catch (e) { toast('Could not close tabs: ' + e.message, 6000); }
@@ -346,7 +352,7 @@ export function tableMenuItems(id) {
   const key = s.id === S.sourceId && S.activeTab === 'grid' ? ((S.keymap || {}).openTableMenu || [])[0] : null;
   items.push({
     label: 'Columns…',
-    title: 'The table menu: show, hide, pin and reorder columns, value filter dropdowns, layout defaults',
+    title: 'The table menu: show, hide, pin and reorder columns, save or copy a layout, value filter dropdowns',
     hint: key ? keyLabel(key) : '',
     onclick: () => openTableMenu(s.id),
   });
@@ -860,6 +866,11 @@ export async function loadSources(select, { navigate = true, openOpts = undefine
     // kept charting the table that just went (or the previous case's)
     // until another table opened.
     refreshHistogram();
+    // Nor the column list pinned to the sidebar, which renderHead
+    // repaints: it went on listing the closed or removed table's columns
+    // (or the previous case's) until another table opened. With
+    // S.sourceId null it says to open one instead.
+    syncColumnDock();
   }
 }
 
@@ -948,6 +959,11 @@ export async function openSource(id, { skipBuild = false } = {}) {
   // the table, so none of them is a reason to take the detail pane away.
   // Decided before S.sourceId is overwritten below.
   const leaving = S.sourceId !== id;
+  // A layout change saveLayout is still waiting to save is the table on
+  // screen's, so it goes now, while S is still that table's (columns.js
+  // says what happened when it went after). Awaited before the layout
+  // fetch below, which on a refresh of this same table reads it back.
+  const layoutSaved = flushLayoutSave();
   recordTabVisit({ kind: 'source', id });
   stashViewState();
   // repaint:false — S.view still belongs to the table being left, and this
@@ -1005,6 +1021,7 @@ export async function openSource(id, { skipBuild = false } = {}) {
   $('empty').hidden = true;
   $('noRows').hidden = true;
 
+  await layoutSaved;
   const saved = await api(`/api/layout?source_id=${id}`).catch(() => ({}));
   // No per-source layout saved yet (a source opened for the first time) —
   // check for a cross-case default saved for this exact set of column
@@ -1403,6 +1420,20 @@ function rootDropZone() {
   const z = el('div', 'sidebar-rootzone', 'drop here to remove from folder');
   wireFolderDrop(z, null);
   return z;
+}
+
+/* Expand a folder and every folder above it, so the tables an import just
+   filed there show in the tree — an import into a folder the analyst had
+   collapsed would otherwise land out of sight. */
+export function revealFolder(id) {
+  const parentOf = new Map(S.folders.map((f) => [f.id, f.parent_id ?? null]));
+  const seen = new Set();
+  let changed = false;
+  for (let fid = id; fid != null && !seen.has(fid); fid = parentOf.get(fid) ?? null) {
+    seen.add(fid);
+    if (S.collapsedFolders.delete(fid)) changed = true;
+  }
+  if (changed) saveCollapsedFolders();
 }
 
 function toggleFolderCollapsed(id) {

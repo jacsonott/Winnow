@@ -73,6 +73,7 @@ The shipped examples map onto these:
 | [`first_last/`](../examples/plugins/first_last/) | A tab that writes a TABLE back — `ingest_rows` output an analyst browses, tags and exports like any other source — and does its long work on a thread of its own, polled from the tab, with `winnow.notify` when a result lands elsewhere |
 | [`pivot/`](../examples/plugins/pivot/) | A tab that aggregates a whole table — drag-and-drop rows/columns/values, the grid's tag chips compiled into its own query, and every subtotal level from one scan |
 | [`esxi_logs/`](../examples/plugins/esxi_logs/) | Ingest formats for a support bundle's ESXi/Linux logs, the profile that pairs them with a dashboard, and the reference `register_dashboard` board |
+| [`systemd_journal/`](../examples/plugins/systemd_journal/) | An ingest format that reads a binary format by its content rather than its name, three input forms landing in one column layout, a header set in `defaults/headers.json` that a `{{all:header_set:…}}` board spans, and damage reported through `winnow.log` rather than refused |
 
 ---
 
@@ -329,6 +330,15 @@ def parse(path, options) -> dict:
   moment the import returns: read the file inside `parse` and the rows
   it yields, never keep `path` for later. The table records the uploaded
   file's name as its path, not the spool's.
+- **A gzipped file arrives decompressed, under the name inside it.**
+  `hostd.0.gz` is routed to the format that claims `hostd.0` and `parse`
+  is given a decompressed copy called `hostd.0`, so reading meaning from
+  the name keeps working and nothing in a parser has to know about gzip.
+  The copy lives in a private temp directory for the duration of the
+  call, like an upload's spool, and the table records the `.gz`. A
+  format that wants to read compressed files ITSELF — a `.journal` with
+  XZ-compressed fields inside it, say — is unaffected: only a file whose
+  own bytes are a gzip stream is unwrapped (see `winnow/gzipped.py`).
 - **Cells may be `str`, `int`, `float`, or `None`.** Everything is
   stringified (`None` → `""`) because source columns are TEXT — the same
   evidence-fidelity rule the CSV path follows. Don't pre-format numbers
@@ -462,7 +472,7 @@ Prefer it to reaching into the app's globals — this is what's supported.
 
 | Field | What it is |
 | --- | --- |
-| `apiVersion` | Contract version of this object (currently `9`) |
+| `apiVersion` | Contract version of this object (currently `11`) |
 | `plugin` | Your plugin's display name |
 | `base` | `/api/plugin/<fs_name>` — prefix for your own routes |
 | `assets` | `/plugin_assets/<fs_name>` — prefix for your own files |
@@ -476,6 +486,7 @@ Prefer it to reaching into the app's globals — this is what's supported.
 | `modal(title, build, opts)` / `closeModal()` | Winnow's modal singleton and its close |
 | `alertDialog(msg, opts)` / `confirmDialog(msg, opts)` / `promptDialog(msg, initial, opts)` | Themed replacements for `window.alert` / `confirm` / `prompt` — all async |
 | `dropdownMenu(anchor, items)` | The app's own small menu, opened under `anchor` — for a choice among a few things; see [Menus](#menus) |
+| `timestampField(label, input)` | The Timeframe dialog's timestamp box: hand it a text `<input>` and it returns the field to append — `label` above, the 📅 calendar beside it — so a range dialog of your own looks and picks dates as the app's do (API 16) |
 | `sectionPanes({sections, label, cls, paneCls})` | The app's two-pane dialog frame, the Tables manager's: sections down a side list by group, the chosen one's pane on the right; see [Dialogs with sections](#dialogs-with-sections) |
 | `showTab(localId?)` | Bring the analyst to one of **your** tabs (reopens it if closed); no argument when you register exactly one |
 | `showPage(name)` | Switch to a built-in page: `'grid'`, `'sql'`, `'notes'`, `'timeline'`, `'watchlist'` (reopens it if closed) |
@@ -490,9 +501,13 @@ Prefer it to reaching into the app's globals — this is what's supported.
 | `state.variables` | The case's variables as `{name: value}` — see [Case variables](#case-variables) |
 | `state.timeRange` | The tables' timeframe filter verbatim — `{enabled, column, start, end}`, the one the table toolbar's ⏱ sets for whichever table the grid shows. Honour it and your tab follows it too. The Timeline page keeps a range of its own and does not follow this one |
 | `state.view` | What the grid is showing right now — `{view_id, row_count}`, filters/search/timeframe applied, or `null` before a table is open. Hand `view_id` to a route that reads THROUGH the view |
+| `state.tsFormat` | The case's timestamp format, as a key: `'raw'` (As stored), `'iso'`, `'iso_ms'`, `'iso_us'`, `'date'`, `'time'`, `'us'`, `'us_date'`. The case's own setting, else this machine's default, else `'iso'` — see [Showing timestamps](#showing-timestamps) |
+| `formatTimestamp(value, format?)` | A stored timestamp as the case says timestamps read — the grid's own formatter, `state.tsFormat` unless you name another key. A value it can't read as a timestamp comes back unchanged |
+| `displayCell(column, value)` | One cell of the table open in the grid, exactly as the grid paints it: a format the analyst set on that column beats the case's, a duration reads `1h 23m 45s`. For a panel that follows the grid |
 | `setVariable(name, value)` | Set one case variable (creates it if new) |
 | `onViewChange(cb)` | Fires after every grid rebuild that installs a view — filter, sort, search, timeframe, table switch — with `{sourceId, viewId, rowCount}`. A search left running in the background fires when it is applied, not when it finishes. Returns an unsubscribe |
 | `onAppearanceChange(cb)` | Fires after every skin / theme / accent change with `{style, themeMode, accent}`. A canvas doesn't inherit CSS, so redraw here. Returns an unsubscribe |
+| `onTimestampFormatChange(cb)` | Fires when a timestamp format changes with `{tsFormat, column}`: the case's or the machine default's (`column` is `null`), or one the analyst set on a column of the grid's table (`column` names it). Re-draw what you formatted. Returns an unsubscribe |
 | `setTimeRange({column, start, end, enabled})` / `clearTimeRange()` | Drive the tables' timeframe filter (the table toolbar's ⏱) — the same object its Timeframe dialog writes, so every other consumer sees it as if typed there. The Timeline's own range is not reachable from a plugin |
 | `openFiltered(sourceId, pairs, opts)` | Jump from your visualization to the EVIDENCE: opens the source and exact-filters it to `[{column, value}, …]`. Clears existing filters — it is a navigation, not a refinement. `opts` carries the rest of a count's question; see [Opening the rows behind a number](#opening-the-rows-behind-a-number) |
 
@@ -507,20 +522,55 @@ it, in the grid, where they can be read, tagged and exported.
 `winnow.openFiltered(sourceId, pairs, opts)` does that. `pairs` are exact
 values, written into the columns' filter boxes, where the filter bar shows
 them. When the count also depended on something exact values can't say,
-pass it in `opts` (API 15):
+pass it in `opts` (API 15; `timeRange` API 16):
 
 | Option | What it is |
 | --- | --- |
 | `where` | Conditions in the filter builder's vocabulary, ANDed into the filter tree: `[{column, op, value}, …]`, `op` one of `equals`, `not_equals`, `contains`, `not_contains`, `starts`, `in` (`value` a list, where `''` is the empty cell, NULL included), `empty`, `not_empty`, `>`, `<`, `>=`, `<=` (numeric on a column the grid types as a number, text comparison otherwise), `regex` |
 | `tags` | The tag filter, in the ribbon's spelling: a tag id, `'!<id>'` to exclude one, `'__any__'`, `'__none__'` |
 | `clearTimeframe` | `true` when your count ignored the tables' timeframe filter (the table toolbar's ⏱). The grid turns it off and says so, or it would show fewer rows than your number |
+| `timeRange` | `{column, start, end}` when your count was over a stretch of time of its own. The tables' timeframe is set to it, on, and the grid says so. Compile your range as the grid does — every value and both bounds through `TS_NORMALIZE`, `column` null for every datetime column OR'd together, both ends included — or the grid shows other rows than you counted; the Pivot's `_time_clauses` is the reference. Takes the place of `clearTimeframe` |
 
 Whatever the table had before is replaced. Make the conditions compile to
-the SQL your count ran: the Pivot's cell does (its `gridFilterFor`), and
+the SQL your count ran: the Pivot's cell does (its `gridFilterFor`, its
+timeframe as `timeRange`), and
 where it can't — a `>` on a column the grid holds as text — it refuses by
 name rather than open other rows under the same filter. A value a filter
 box can't spell (one with a line break) still filters: it goes into the
 tree as an `equals` instead of being dropped.
+
+### Showing timestamps
+
+The analyst picks how timestamps read — per case (Case ▾ → Case
+settings → Timestamps), with a machine default under it — and the grid
+shows every datetime column that way, whatever shape the file wrote.
+A value your tab shows straight from the case is the stored text: a
+pivot label of `6/3/2026 1:02:03 PM` beside a grid that says
+`2026-06-03 13:02:03`. Run it through the context instead (API 17):
+
+```js
+const shown = col.type === 'datetime' ? winnow.formatTimestamp(value) : value;
+winnow.onTimestampFormatChange(({ column }) => { if (!column) redraw(); });
+```
+
+- **Format what you show, never what you send.** Group, filter, match
+  and `openFiltered` on the stored value: two spellings of one instant
+  are two values in the table, and a formatted one matches nothing.
+- **Only datetime columns.** `columns` in `state.sources` carries each
+  column's `type`; format the ones typed `datetime`. A value that does
+  not read as a timestamp comes back unchanged, so a stray note in a
+  timestamp column shows as written.
+- **Order by time, not by the stored text.** Shown formatted,
+  `6/10/2026` sorting before `6/3/2026` reads as shuffled.
+  `winnow.formatTimestamp(value, 'iso_us')` is a text that sorts in time
+  order (the Pivot's `keyOrder`).
+- **A panel that follows the grid** uses `winnow.displayCell(column,
+  value)` instead, so a format the analyst set on that one column holds
+  in your panel too (`top_values/`).
+- What you write into a table — `ingest_rows`, a description you render
+  — stays stored text, as every table's does; the grid formats it there.
+
+The Pivot, First/Last and Top values examples all do this.
 
 ### Keeping a tab's state across a case close
 
@@ -690,13 +740,36 @@ field.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDe
 | `'-'` | A rule between groups of entries |
 | `{ header }` | A small section label, uppercased; `literal: true` keeps it as typed, in mono, for a value such as a column name or a path |
 
-Other keys the app's own menus use are not part of this contract. The
-menu does not move the focus when it opens, and does not put it back when
-it closes — true of every menu in the app. If picking an entry re-renders
-the element that opened it, a keyboard user's focus lands on `<body>`:
-focus the new node yourself when the menu was opened from the keyboard,
-as the bundled [`pivot/`](../examples/plugins/pivot/) and
+Other keys the app's own menus use are not part of this contract. A
+menu of five entries or fewer does not move the focus when it opens, and
+does not put it back when it closes — true of every such menu in the app.
+One with **more than five** pickable entries opens with a search box at
+its top and the focus in it: typing narrows the entries (headers follow
+what is left under them), Enter picks the first one left, Down steps into
+the entries, and Escape closes the menu and puts the focus back on
+`anchor`. You don't opt in; it is the same rule as every menu in Winnow.
+Either way, if picking an entry re-renders the element that opened it, a
+keyboard user's focus lands on `<body>`: focus the new node yourself when
+the menu was opened from the keyboard, as the bundled
+[`pivot/`](../examples/plugins/pivot/) and
 [`first_last/`](../examples/plugins/first_last/) field lists do.
+
+### Drop-down lists
+
+A plain `<select>` in your tab, panel or dashboard is already the app's:
+the themed base rule styles it, and once it holds more than five options
+a press on it (or Alt+↓, F4, Space or a typed letter while it has the
+focus) opens Winnow's searchable list instead of the browser's. The
+select itself is untouched. Read `.value` and listen for `change` as
+usual: picking from the list sets the select and fires `input` and
+`change` on it, only when the value changed. Two attributes adjust it:
+
+| Attribute | Effect |
+| --- | --- |
+| `data-search="off"` | Keep the browser's own list, however long |
+| `data-search="on"` | Searchable however short |
+
+A list box (`multiple`, or `size` above 1) is left alone.
 
 ### Dialogs with sections
 
@@ -884,7 +957,7 @@ evidence.
 ### Following the grid
 
 The `winnow` context here is the same object a tab gets — one builder
-makes both — but four of its members are the ones a panel lives on:
+makes both — but five of its members are the ones a panel lives on:
 
 ```js
 export default function mount(container, winnow) {
@@ -920,6 +993,10 @@ export default function mount(container, winnow) {
   (`getComputedStyle(document.documentElement).getPropertyValue('--accent')`
   and friends) at draw time and redraw here, and your panel follows the
   analyst's look — including a custom accent — like the rest of the app.
+- `winnow.displayCell(column, value)` is a value as the grid under your
+  panel paints it — a timestamp in the case's format, or the one set on
+  that column — and `winnow.onTimestampFormatChange(cb)` says when that
+  changed. See [Showing timestamps](#showing-timestamps).
 
 `top_values/` is the worked example: the ten most common values of a
 column for the current view, listed from the app's own
@@ -1307,7 +1384,14 @@ def register(api):
 
 `api.NUM_RE` is there too — the same "does this look numeric" test the
 grid uses for right-alignment and numeric sorting, so a plugin's tables
-agree with the rest of the app.
+agree with the rest of the app. It accepts exactly the text SQLite's
+`CAST(x AS REAL)` reads in full (a sign, a decimal point, an exponent such
+as `1.5E+09`, spaces either side; never `1,024`), so gate every cast on it,
+`CASE WHEN x REGEXP '<NUM_RE.pattern>' THEN CAST(x AS REAL) END`, and use
+the pattern itself rather than a copy: a column the import typed as a
+number then has no value your cast reads as NULL. A number column can
+also hold placeholders such as `-` and `N/A` where a value is missing;
+the gated cast reads those as NULL, as it does a blank.
 
 Module-level helpers that never see `api` can import them directly
 instead; the three bundled examples that build SQL this way do exactly
@@ -1631,8 +1715,12 @@ python server.py --plugins-dir ~/src/my-winnow-plugins
 
 Installs from the UI always land in the first directory (`plugins/`).
 
-**Versioning:** the current plugin API version is **15** (the tab
-context's `openFiltered` options — `where`, `tags`, `clearTimeframe` —
+**Versioning:** the current plugin API version is **17** (the tab
+context's `formatTimestamp`, `displayCell`, `state.tsFormat` and
+`onTimestampFormatChange` arrived in 17, which took the context's own
+`apiVersion` to 11; its `timestampField` and `openFiltered`'s
+`timeRange` option arrived in 16, which took it to 10; its
+`openFiltered` options — `where`, `tags`, `clearTimeframe` —
 arrived in 15, which took the context's own `apiVersion` to 9;
 `sectionPanes` arrived in 14, which took it to 8; its `dropdownMenu` arrived in 13, which took it to 7;
 in 12 the SQL
@@ -2000,7 +2088,7 @@ What every API-route and row-action handler receives:
 | `GET /api/plugins` | Everything loaded: plugins, formats, tabs, row actions, dashboards, toolbar and page panels, directories, and this build's `api_version` |
 | `POST /api/plugins/toggle` | `{fs_name, scope}` — `scope` is `on_all` / `off_all` (Everywhere), `on_case` / `off_case` / `follow_case` (this case); persists and reloads. The older `{fs_name, enabled}` still means `on_all` / `off_all` |
 | `POST /api/plugins/install` | Multipart install; copies into `plugins/` |
-| `POST /api/ingest/plugin/path` | `{path, format_id, name?, options?}` — ingest by server path |
+| `POST /api/ingest/plugin/path` | `{path, format_id, name?, options?, folder_id?}` — ingest by server path; `folder_id` (from `GET /api/folders`) files the table in that table folder, and an unknown one is a 400 |
 | `POST /api/ingest/plugin/upload` | Multipart sibling of the above |
 | `GET /plugin_assets/<fs_name>/<path>` | A plugin's own files |
 | `* /api/plugin/<fs_name>/<route>` | A plugin's registered routes |

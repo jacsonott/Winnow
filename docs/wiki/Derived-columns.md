@@ -32,13 +32,43 @@ Things to know before you rely on one:
   or looked-up values is a number column when every value in it is a
   plain number such as `2048` or `-1.5`, the rule an imported column
   follows, so a byte count captured with a regex sorts by size and
-  `>1000` compares numbers. Empty cells don't count either way; one value
-  that isn't a plain number (`1,024`, `0x1F`, `N/A`) keeps the column
-  text. The type is decided when the column finishes building, and again
+  `>1000` compares numbers. Empty cells and placeholders such as `-` and
+  `N/A` don't count either way (the column needs at least one number);
+  one value that isn't a number (`1,024`, `0x1F`, `unknown`) keeps the
+  column text. The type is decided when the column finishes building, and again
   after **Re-derive…**, and the table menu shows it as `number · derived`.
   On a merged table the column is a number column when no member table's
   copy holds text. A timestamp column is always a datetime column, and
   **Duration between two columns** always a number column.
+- **Timestamps can be a datetime column too.** A column of extracted,
+  decoded, combined or looked-up values is a datetime column when every
+  value in it is written `YYYY-MM-DD HH:MM:SS`, with or without a
+  fraction of a second after it (`2024-01-05 13:25:21.1234567`). That is
+  how EvtxECmd, MFTECmd and the other EZ Tools write times, and how every
+  derived timestamp is written. One value in another shape (a `T` between
+  the date and the time, a time zone after it, a US date, a `-`) keeps
+  the column text; derive a timestamp from it with **Parse a timestamp**
+  to get a datetime column. On a merged table the column is a datetime
+  column when no member table's copy holds anything else.
+- **First non-empty value over datetime columns is a datetime column,**
+  whatever format each of them stores its times in. Two timestamp
+  columns can look the same in the grid, since every datetime column is
+  shown in the case's timestamp format, while one table stores
+  `2024-01-05T13:25:21Z` and the other `1/5/2024 1:25:21 PM`. When every
+  column it reads is a datetime column, **First non-empty value** writes
+  each time as `YYYY-MM-DD HH:MM:SS`, keeping any fraction of a second,
+  so both of those come out as `2024-01-05 13:25:21`. The result sorts by
+  time, can be chosen in the timeframe filter, the histogram and the
+  Timeline, and is shown in the same timestamp format as the columns it
+  came from. A time written with an offset, such as `+02:00`, is
+  converted to UTC, as **Parse a timestamp** converts one; a zone written
+  as a name (`EST`, `Europe/Paris`) can't be converted, so that value
+  isn't read. A value that isn't a time (`-`, `N/A`) is passed over like
+  a blank one, and a row that has something in one of the columns but no
+  time in any of them is left empty and counted as unparsed. When any of
+  the columns isn't a datetime column, every value is copied as stored.
+  A column made this way with an earlier version of Winnow holds the
+  values as stored until you **Re-derive…** it.
 - **It doesn't change what the table is.** Saved filters,
   [Timeline configurations](Timeline-search-and-watchlist.md#choosing-the-timestamp-type-and-body)
   and merging are matched on the file's own columns, so adding a derived
@@ -73,7 +103,9 @@ while you try different options.
 1. Pick what to make from the list. Every operation in the tables below
    has its own entry, except the timestamp formats: they share one entry,
    **Parse a timestamp**, and you choose the format from its **Format**
-   list.
+   list: the built-in formats, then **Your formats** (the ones you saved,
+   and **Custom pattern** for writing a new one; see
+   [Custom patterns](#custom-patterns)).
 2. **Parse column** — the column to read. Opened from a header it is that
    column. Opened from the table menu it starts on the first column that
    looks like a timestamp: a datetime column, else one whose values or
@@ -102,9 +134,21 @@ a format yourself, changing to a different entry and back keeps it; a new
 where the cursor starts, to narrow it: `json`, `base64`, `lookup`. A
 timestamp format is found through **Parse a timestamp**, which then shows
 the format that matched (`filetime` shows *Windows FILETIME*); click it
-and that format is picked. The arrow keys move through the list, and
+and that format is picked. Your saved formats are found by name the same
+way. The arrow keys move through the list, and
 `Enter` in the search box picks the first match. `Esc` clears the
 search; with the search empty, it closes the dialog.
+
+**Searching the lists.** **Parse column**, **Format** and an operation's
+own lists (**Lookup table**, **Its key column**, **Value to bring back**,
+**+ column…** and the rest) open with a search box once they hold more
+than five choices. Type any part of a name (`user` finds `UserId` and
+`UserName`), and `Enter` takes the top match. Every word you type
+has to appear, in any order, so `logon type` finds `LogonType`. The
+**Format** list also matches its group names, so `your` lists the
+formats you saved. Typing on a list that has the focus starts the search
+with that letter. `Esc` closes the list and leaves the choice as it was.
+More in [Searching a drop-down list](Settings-and-shortcuts.md#searching-a-drop-down-list).
 
 **Pinning favourites.** Point at an entry and click the ☆ beside it to
 pin it to a **Pinned** section at the top of the list, in the order you
@@ -145,10 +189,28 @@ exactly those rows.
 
 Every timestamp operation writes the same shape: `YYYY-MM-DD HH:MM:SS`,
 with a six-digit fraction (`.ffffff`) when the source carries sub-second
-precision. That is what makes the column sort correctly as text and line
-up with every other datetime column in the case. How it is *displayed* is
+precision. That is what makes the column sort correctly as text, from an
+index, and line up with every other datetime column in the case. Rows in
+the same second sort by their fraction. A column
+the import already recognized as datetime (US-style `1/5/2024 1:22:01 PM`,
+for one) sorts chronologically without one; deriving it is still worth it
+for a very large table you sort often, since an ISO column sorts faster. How it is *displayed* is
 a separate choice: right-click the header to pick a display format, or set
 the default in [Settings](Settings-and-shortcuts.md).
+
+**Fractions of a second are shown.** When the column's values carry a
+fraction of a second, the default display format, `YYYY-MM-DD HH:MM:SS`,
+shows it: to the millisecond (`2025-11-25 19:46:40.087`) when no value
+goes past the millisecond, otherwise to the microsecond
+(`2025-11-25 19:46:40.087123`). A Unix epoch in milliseconds shows its
+milliseconds this way, rather than every row in a second showing that same
+second. A column whose values are all whole seconds is shown to the second,
+and so is a fraction of all zeros, such as the `.000000` FILETIME writes for
+a whole second. Every other display format is kept as it is: a case set to
+`MM/DD/YYYY HH:MM:SS` shows the column that way, and one set to
+`YYYY-MM-DD HH:MM:SS.mmm` shows milliseconds. To see the column to the
+second, pick `YYYY-MM-DD HH:MM:SS` from its header's right-click menu. The
+menu ticks the format the column is shown in.
 
 **Time zones.** Epoch-style values (Unix, FILETIME, WebKit, Mac, .NET) are
 UTC by definition. A value that carries its own offset (`Z`, `UTC`, `GMT`,
@@ -156,7 +218,7 @@ UTC by definition. A value that carries its own offset (`Z`, `UTC`, `GMT`,
 exactly as written, unless you fill in **Source UTC offset** (`-05:00`,
 `+0530`, `+5`), a fixed offset Winnow subtracts to reach UTC. An offset in
 the value wins over the setting. Winnow never guesses daylight saving: in
-the ISO 8601, dd Mmm yyyy, Mmm dd yyyy and US formats, a value ending in a zone it
+the ISO 8601, dd Mmm yyyy, Mmm dd yyyy and US formats and in custom patterns, a value ending in a zone it
 can't convert, such as `EST` or `Europe/Paris`, counts as unparsed rather
 than being read as if it were UTC. RFC 2822 dates convert the zones that
 standard defines (`UT`, `GMT`, `Z`, `EST`/`EDT`, `CST`/`CDT`, `MST`/`MDT`,
@@ -167,7 +229,7 @@ time is UTC and the sender's own zone is unknown, so it is kept as UTC and
 
 | Operation | Accepts | Example input → output |
 | --- | --- | --- |
-| **Unix epoch** | Seconds, milliseconds, microseconds or nanoseconds since 1970, with an optional fraction. **Unit**: `auto`, `s`, `ms`, `us`, `ns` | `1704461121` → `2024-01-05 13:25:21`<br>`1704461121000` → `2024-01-05 13:25:21.000000` |
+| **Unix epoch** | Seconds, milliseconds, microseconds or nanoseconds since 1970, with an optional fraction. Nanoseconds are kept to the microsecond, the finest the stored shape holds. **Unit**: `auto`, `s`, `ms`, `us`, `ns` | `1704461121` → `2024-01-05 13:25:21`<br>`1704461121087` → `2024-01-05 13:25:21.087000`<br>`1704461121.5` → `2024-01-05 13:25:21.500000` |
 | **Windows FILETIME** | 100-ns ticks since 1601: decimal, `0x` hex, or bare hex that contains a letter | `133489347210000000` → `2024-01-05 13:25:21.000000`<br>`0x01DA3FD5B5A3E000` → `2024-01-05 12:50:06.885068` |
 | **WebKit/Chrome epoch** | Microseconds since 1601 (Chromium History, Cookies, Downloads) | `13348934721000000` → `2024-01-05 13:25:21.000000` |
 | **BSD syslog (Mmm dd hh:mm:ss)** | Year-less syslog lines. **Year of first line** is required | `Dec 31 23:59:59 host sshd[2]: …` → `2023-12-31 23:59:59` |
@@ -181,11 +243,100 @@ time is UTC and the sender's own zone is unknown, so it is kept as UTC and
 | **Apache access log** | `dd/Mmm/yyyy:hh:mm:ss +zzzz`, brackets optional | `[05/Jan/2024:13:22:01 +0100]` → `2024-01-05 12:22:01` |
 | **RFC 2822 (email date)** | Email and HTTP dates; two-digit years 50–99 are 19xx, 00–49 are 20xx; a zone RFC 2822 doesn't define (`CET`, `IST`…) counts as unparsed | `Fri, 05 Jan 2024 13:22:01 -0500` → `2024-01-05 18:22:01` |
 | **US MM/DD/YYYY hh:mm:ss** | US dates, seconds optional, optional AM/PM in any common spelling (`PM`, `pm`, `p.m.`) and optional zone | `1/5/2024 1:22:01 PM` → `2024-01-05 13:22:01` |
+| **dd-mm-yyyy hh:mm:ss** | Day-first dates with dashes, the day and month one or two digits, seconds and fraction optional, optional AM/PM and optional zone. Dashes are read day first and slashes month first (the US operation above) | `23-06-2026 13:05:01` → `2026-06-23 13:05:01`<br>`5-1-2026 1:05 PM` → `2026-01-05 13:05:00` |
+| **Custom pattern** | Any layout you write as a pattern (see [Custom patterns](#custom-patterns)), with optional zone | `14.03.2026 13:22:01,482` with `dd.MM.yyyy HH:mm:ss,fff` → `2026-03-14 13:22:01.482000` |
 
-The text formats, BSD syslog and Excel serial dates also take **Source UTC
+The text formats, custom patterns, BSD syslog and Excel serial dates also take **Source UTC
 offset**; Unix, FILETIME, WebKit, Mac and .NET values are UTC already and
 don't. With it set to `-05:00`, the ISO value `2024-01-05 13:22:01` becomes
 `2024-01-05 18:22:01`.
+
+### Custom patterns
+
+When no built-in format reads a column, choose **Custom pattern** at the
+bottom of the **Format** list and write the layout in **Pattern**, the way
+Timeline Explorer and the EZ Tools take one: `dd.MM.yyyy HH:mm:ss` reads
+`14.03.2026 13:22:01`. The line under the box says what the pattern reads,
+written for 14 March 2026 at 13:22:01 (*Reads values like 14.03.2026
+13:22:01*), so you can see which number is the day and which the month,
+or says what is wrong with it. The preview shows what it makes of the
+column.
+
+| Letters | Read as | Example |
+| --- | --- | --- |
+| `yyyy`, `yy` | Year: four digits, or two (`50`–`99` are 19xx, `00`–`49` are 20xx) | `2026`, `26` |
+| `MM`, `M` | Month as a number | `03`, `3` |
+| `MMM`, `MMMM` | Month name in English, abbreviated or in full (either is read for either) | `Mar`, `March` |
+| `dd`, `d` | Day of the month | `14` |
+| `ddd`, `dddd` | Weekday name, read and skipped | `Sat`, `Saturday` |
+| `HH`, `hh`, `H`, `h` | Hour | `13`, or `01` with `tt` |
+| `mm`, `m` | Minute | `22` |
+| `ss`, `s` | Second | `01` |
+| `fff` (any number of `f`) | Fraction of a second, any number of digits | `482` |
+| `tt` | AM or PM, in any common spelling (`PM`, `pm`, `p.m.`) | `PM` |
+| `zzz`, `Z`, `K` | Time zone: `Z`, `UTC`, `GMT` or an offset (`+02:00`, `+0200`, `+02`, `GMT+2`) | `+01:00` |
+| `'text'` | Text the values carry, as written; `\` before one character does the same | `'at'` |
+| `T` | A literal `T`, as in `yyyy-MM-ddTHH:mm:ss` | `T` |
+| a space | One or more spaces or tabs | |
+| anything else | Itself: `-`, `/`, `.`, `:`, `,`, `[` and so on | |
+
+The letters are read the way people write a layout, not only the way .NET
+reads them:
+
+- **`mm` is the minute next to an hour or a second, and the month
+  anywhere else**, in either case. `dd-mm-yyyy hh:mm:ss` and
+  `dd-MM-yyyy HH:mm:ss` mean the same thing, and so does
+  `YYYY-MM-DD HH:MM:SS`, the way Winnow's display formats are labelled.
+- **`hh` and `HH` are the same.** An hour is read from 0 to 23, and made
+  12-hour only by an AM/PM in the value, which the pattern reads with `tt`.
+- **A number next to another number is its full width.** In
+  `yyyyMMddHHmmss`, `MM` is always two digits. Elsewhere `dd` also reads
+  `5`, and `d` also reads `14`.
+- **A fraction may be missing.** In `ss.fff`, a value without the dot and
+  the digits still reads, and either `.` or `,` may come before them.
+- **Upper case `YYYY`, `DD` and `SS` work too.** Three or more `S` are a
+  fraction, as in Java's `HH:mm:ss.SSS`.
+
+A pattern written with `%` signs is read as strftime instead (Python, C,
+plaso): `%d-%m-%Y %H:%M:%S`. Winnow reads `%Y %y %m %b %B %d %e %a %A %H
+%I %M %S %f %p %z %Z`, the shorthands `%T` (`%H:%M:%S`), `%R`, `%F`
+(`%Y-%m-%d`) and `%D`, and `%%`. Other letters in a strftime pattern are
+literal text.
+
+A pattern needs a year, a month and a day. Text that isn't one of the
+letters above has to be quoted: `dd MMM yyyy 'at' HH:mm` reads
+`14 Mar 2026 at 13:22`, and an unquoted word is refused with a message
+saying to quote it. A year-less syslog stamp is read by **BSD syslog**
+instead.
+
+The pattern has to cover the whole timestamp, so a value that goes on
+past it counts as unparsed rather than losing part of its time:
+
+- A date-only pattern such as `dd-MM-yyyy` doesn't read
+  `14-03-2026 13:22:01`. Reading it would put every row at midnight.
+- A pattern without `tt` doesn't read `1:22:01 PM`, which would come out
+  twelve hours early.
+- A pattern that stops at the minutes or the seconds doesn't read a value
+  with seconds or a fraction after them. Add `:ss` or `.fff`.
+
+Anything else after the timestamp is left alone, so a pattern can read the
+start of a whole log line. A zone after it is converted to UTC, as with
+the built-in formats, and **Source UTC offset** shifts a value that has no
+zone.
+
+**Save as a format…** beside the pattern keeps it: name it, and it joins
+the **Format** list under **Your formats** for every case on this machine,
+and Winnow tries it when it suggests a format. A saved format wins a tie
+with a built-in one, so `dd/MM/yyyy` is suggested over the US format for a
+column where every day is 12 or under, which both read. Saved formats are
+listed, edited and deleted in
+[Settings → Timestamps](Settings-and-shortcuts.md#parsing-formats).
+
+A column made with a pattern keeps the pattern, not a link to the saved
+format: its ƒ tooltip shows it (*Custom pattern dd.MM.yyyy HH:mm:ss,fff*),
+**Re-derive…** lets you correct it, and it travels in a session to a
+machine that has never seen the format. Editing or deleting the saved
+format changes no column.
 
 ### Auto-ranging epochs
 
@@ -419,12 +570,20 @@ derive **Base64 decode** from that column.
 
 | Operation | What it does | Example |
 | --- | --- | --- |
-| **First non-empty value** | The **Parse column**, then each column under **Then try**, in order; the first that isn't blank wins. All blank stays blank | `SubjectUserName` blank, then `TargetUserName` = `alice` → `alice` |
-| **Row as JSON** | The **Parse column** plus the listed **Columns** as one compact JSON object per row, for pasting into a ticket or a note. Every other column starts listed; remove what you don't want. **Skip empty cells** leaves blanks out | `{"Host":"WS01","EventId":4624,"Code":"007"}` |
+| **First non-empty value** | The **Parse column**, then each column under **Then try**, in order; the first that isn't blank wins. All blank stays blank. When every column is a datetime column, the first time wins and the result is a datetime column, whatever format each column stores its times in (see [What a derived column is](#what-a-derived-column-is)). On a merged table the columns can each be in different tables (see [Derived columns on merged tables](#derived-columns-on-merged-tables)) | `SubjectUserName` blank, then `TargetUserName` = `alice` → `alice`; `TimeCreated` blank, then `Timestamp` = `1/5/2024 1:25:21 PM` → `2024-01-05 13:25:21` |
+| **Row as JSON** | The **Parse column** plus the listed **Columns** as one compact JSON object per row, for pasting into a ticket or a note. Every other column starts listed; remove what you don't want. **Skip empty cells** leaves blanks out. On a merged table the list includes the **From table** column, so each object can say which table its row came from | `{"Host":"WS01","EventId":4624,"Code":"007"}` |
 
 In **Row as JSON**, a cell is written as a bare number only when that
 number reads back exactly as the cell did, so `4624` is a number while
 `007` and `1.10` stay strings.
+
+On a merged table with a **From table** column, that column starts in
+**Row as JSON**'s list like the others. Each row's object then names its
+table the way the merge does, by its nickname if it has one:
+`{"Host":"WS01","From table":"DC01 Security","EventId":4624}`. Remove
+**From table** from the list to leave it out. If you rename a table
+later, Winnow recomputes the column on that table so the name in the
+JSON stays the same as the **From table** column.
 
 ## Comparing two times
 
@@ -492,14 +651,42 @@ finish*.
 
 ## Derived columns on merged tables
 
-A [merged table](Working-with-tables.md) shows a derived column when every
-member table has a derived column of that name. Add one while the merge is
-open and Winnow adds it to each member table, checking all of them first,
+A [merged table](Working-with-tables.md) shows its tables' derived columns
+along with their other columns. With **Keep every column**, a column
+derived on only some of the tables is shown too, and is empty in the rows
+of the others, just like a column only some of the files have. With
+**Only shared columns**, it's shown only when every table has a derived
+column of that name. A column you derive on one table later appears in
+every merge that table is in, with no need to edit the merge.
+
+Add one while the merge is open and Winnow adds it to each member table, checking all of them first,
 so a name clash on one member stops it everywhere. One job fills it in,
 working through the member tables one after another; its row in the jobs
 panel says which table it is on, such as `User — 2/4: b.csv`. Cancelling
-it removes the new column from every member table. The preview samples the
-first member, or the merged view under **This view**.
+it removes the new column from every member table.
+
+The columns it reads can be any of the merge's columns, including one only
+some of its tables have. A table without that column reads it as empty,
+just as the merge shows that table's rows. This is what makes
+**First non-empty value** useful on a merge of two tools' output: with
+EvtxECmd's `TimeCreated` in one table and MFTECmd's `Created0x10` in
+another, **First non-empty value** of `TimeCreated` then `Created0x10`
+gives one **When** column that holds each row's own time, and a datetime
+column that sorts both tables' rows together. The tables don't have to
+store their times the same way: a table of ISO times with a `Z` and one
+of US dates combine into one datetime column too (see
+[What a derived column is](#what-a-derived-column-is)). Each table is
+judged on the columns it has, so a table with only `TimeCreated` and one
+with only `Created0x10` both count as all datetime columns.
+A table that has none of the columns gets an empty column, which is not
+counted as unparsed. The merge's **From table** column can't be derived
+from, since none of the tables holds it. The exception is **Row as JSON**,
+which can include it (see [Combining columns](#combining-columns)).
+
+The preview samples the first member table that has the column, or the
+merged view under **This view**. For an operation that reads several
+columns, such as **First non-empty value**, it samples rows from every
+member table that has any of them, so you see each column answer.
 
 A derived column on one member table is never shown as another member's
 column from its file, even when the two have the same name. If `b.csv`
@@ -512,7 +699,8 @@ Two things work differently on a merge:
 - A lookup's **Lookup table** must be a real table, never a merge.
 
 **Re-derive…**, **Change the field path…**, **Rename derived column…** and
-**Remove derived column…** on a merge change every member table's copy.
+**Remove derived column…** on a merge change the copy in every member table
+that has the column, and leave the other tables alone.
 Winnow checks all of them first: if another derived column on any member
 is built from it, or the members compute it with different operations,
 nothing changes. The members are recomputed by one job, one table after
@@ -520,9 +708,15 @@ another; the merged column's ƒ
 tooltip says *building…* until all of them finish, and its **Show N unparsed rows**
 count covers every member. Cancelling that job part-way keeps the tables it
 finished, marks the one it was on *incomplete*, and leaves the rest as they
-were. **Remove derived column…** says it removes the
-column from all the tables in the merge. A rename on a merge checks the new
-name against every member table, including one without the column.
+were. **Remove derived column…** says which tables it removes the column
+from: all the tables in the merge, or the ones that have it. A rename on a
+merge checks the new name against every member table, including one
+without the column.
+
+**Show N unparsed rows** on a merge counts the tables that have the
+column. When only some tables have it and one without it has a column it
+reads, the merge can't tell that table's rows from unparsed ones, so
+Winnow says which table to open instead of filtering.
 
 ## Derived columns travel with the case
 

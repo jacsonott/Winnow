@@ -484,7 +484,9 @@ html[data-stripes="off"][data-style][data-theme] { --row-even: var(--ink); }
 }
 .job-head { display: flex; align-items: center; gap: 8px; }
 .job-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.job-phase { color: var(--dim); text-transform: uppercase; font-size: 10px; letter-spacing: .06em; }
+/* Never wrapped: a two-word badge ("out of space", "upload failed") broken
+   over two lines beside the name reads as two badges. */
+.job-phase { flex: none; white-space: nowrap; color: var(--dim); text-transform: uppercase; font-size: 10px; letter-spacing: .06em; }
 .job-phase.error { color: var(--danger); }
 .job-phase.done { color: var(--str); }
 .job-x {
@@ -2371,6 +2373,52 @@ textarea:focus { border-color: var(--accent); outline: none; }
 /* A note is dim text that is not a key: a plugin's name beside its action. */
 .menu-item-note { flex: 0 0 auto; color: var(--text-faint); font-size: 10px; }
 .menu-item-sub[aria-haspopup] { padding-right: 8px; }
+/* A text box with values to pick from (ui.js comboBox, never a
+   <datalist>, whose list the browser draws white on every skin). The
+   list is an ordinary .menu, so it wears each skin the way every menu
+   does; the ▾ sits inside the box's right edge, where a <select> keeps
+   its arrow. The wrapper takes the box's place in a flex row. */
+.combo { position: relative; display: flex; flex: 1 1 auto; min-width: 0; }
+.combo > input { flex: 1 1 auto; min-width: 0; padding-right: 24px; }
+.combo-caret {
+  position: absolute; top: 1px; right: 1px; bottom: 1px; width: 22px;
+  display: grid; place-items: center; padding: 0;
+  background: none; border: 0; color: var(--dim); font-size: 11px; cursor: pointer;
+}
+.combo-caret:hover, .combo.open .combo-caret { color: var(--text); }
+.combo-list { max-height: min(280px, 50vh); }
+.combo-option.current { color: var(--accent); }
+.combo-option.active { background: var(--panel-2); box-shadow: inset 2px 0 0 var(--accent); }
+/* A drop-down list with more than five options (selectsearch.js): the
+   select stays, and its list is this — a search box over the options.
+   Above a confirm overlay (65), since a prompt can hold a select too. The
+   box stays put and the list scrolls under it; selectsearch.js sets the
+   height it may take. The list is positioned so an option's offsetTop is
+   measured from the list's own top, which is what keeping the
+   highlighted option in sight reads. */
+.select-search { z-index: 66; padding: 6px; gap: 4px; overflow: hidden; max-width: min(480px, 92vw); }
+.select-search-list {
+  position: relative; flex: 1 1 auto; min-height: 0; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 1px;
+}
+.select-search-option { padding: 5px 9px; }
+.select-search-option.current { color: var(--accent); }
+.select-search-option.active { background: var(--panel-2); box-shadow: inset 2px 0 0 var(--accent); }
+.select-search-hit {
+  background: color-mix(in srgb, var(--accent) 24%, transparent); color: inherit;
+  border-radius: 2px;
+}
+.vp-note.select-search-note { flex: 0 0 auto; padding: 4px 8px 2px; }
+/* The select whose list is up keeps its focus ring while the caret is in
+   the search box. */
+select.select-search-open { border-color: var(--accent); }
+/* A drop-down menu's search box (ui.js menuFinder): the first row of a
+   menu with more than five things to pick. */
+/* Two classes each: .vp-search and .vp-note come later in this file. */
+/* Sticky, so a long menu scrolls under its search box rather than taking
+   it away. */
+.vp-search.menu-find { position: sticky; top: 0; z-index: 1; flex: 0 0 auto; margin: 0 2px 4px; width: auto; }
+.vp-note.menu-find-none { padding: 6px 10px; }
 /* Pinning: a ☆ on hover in a submenu, ✕ on a pinned row at the top, and a
    drop zone the root shows only while a pin is being dragged. */
 /* Dim at rest rather than hidden: the ☆ is how pinning gets discovered. */
@@ -3272,6 +3320,24 @@ textarea:focus { border-color: var(--accent); outline: none; }
 .home-pane .tm-cols-top .side-search { flex: 1 1 auto; min-width: 0; font-size: 12.5px; padding: 6px 9px; }
 .home-pane .tm-cols-top .tm-cols-count { white-space: nowrap; }
 .home-pane .home-box { flex: 1 1 0; min-height: 0; margin-top: 8px; }
+/* A group's own list opens with its folders (groupFolderStrip): where its
+   new cases are filed and what imports into them have pinned. A head
+   line (label, Add folder…), then a line per folder, the first one
+   marked as where new cases start. */
+.home-group-folder {
+  display: flex; flex-direction: column; gap: 4px; min-width: 0; margin-bottom: 8px;
+  padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--ink);
+  font-size: 12px;
+}
+.hgf-head, .hgf-row { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 24px; }
+.hgf-label { flex: 0 0 auto; font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); }
+.hgf-path { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.hgf-path.mono { font-family: var(--mono); font-size: 11.5px; direction: rtl; text-align: left; }
+.hgf-none { color: var(--dim); }
+.hgf-how { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); }
+.hgf-head .hgf-add { margin-left: auto; }
+.hgf-first { flex: 0 0 auto; font-size: 11px; color: var(--accent); }
+.hgf-row .btn { flex: 0 0 auto; }
 .home-box .side-preview-foot { height: 30px; }
 .home-foot { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; margin-top: 12px; flex-wrap: wrap; }
 .home-foot-spacer { flex: 1; }
@@ -3399,6 +3465,30 @@ textarea:focus { border-color: var(--accent); outline: none; }
 .derived-out { flex: 1 1 auto; min-width: 0; }
 .derived-out.bad, .fb-help.bad { color: var(--danger, #c0392b); }
 .derived-name { font-family: var(--mono); }
+/* A custom timestamp pattern: wide and in the grid's monospace, since
+   every character of it is meant literally; what it reads, and "Save as
+   a format…", on the line under it, lined up with the input. */
+.derived-param input.derived-pattern { flex: 1 1 auto; min-width: 0; font-family: var(--mono); }
+.derived-pattern-line { display: flex; align-items: center; gap: 10px; margin: -2px 0 8px 160px; min-height: 26px; }
+.derived-pattern-example { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.derived-save-format { flex: 0 0 auto; }
+
+/* Settings → Timestamps → Parsing formats (buildParseFormatsEditor). */
+.tsf-list { margin: 6px 0 10px; border: var(--border-w) solid var(--line); border-radius: var(--radius-sm); }
+.tsf-empty { margin: 8px 10px; }
+.tsf-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-top: 1px solid var(--line); }
+.tsf-row:first-child { border-top: 0; }
+.tsf-text { flex: 1; min-width: 0; }
+.tsf-top { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.tsf-name { font-weight: 600; }
+.tsf-pattern { font-family: var(--mono); font-size: 12px; color: var(--text); }
+.tsf-example { margin: 2px 0 0; overflow-wrap: anywhere; }
+.tsf-acts { flex: 0 0 auto; display: flex; gap: 6px; }
+.tsf-editor { margin: 6px 0 4px; padding: 8px 10px; border: var(--border-w) solid var(--line); border-radius: var(--radius-sm); }
+.tsf-editor .derived-row input.derived-pattern { font-family: var(--mono); }
+.tsf-meaning, .tsf-result { margin: -4px 0 6px 160px; min-height: 16px; overflow-wrap: anywhere; }
+.tsf-result { font-family: var(--mono); }
+.tsf-key { margin-top: 10px; grid-template-columns: max-content 1fr; }
 
 /* A dialog in two panes (sideRail in ui.js): what to choose listed down
    the left, everything about it on the right. The Add derived column
@@ -3452,6 +3542,13 @@ textarea:focus { border-color: var(--accent); outline: none; }
 .side-rail-row:hover .side-rail-pin, .side-rail-row:focus-within .side-rail-pin,
 .side-rail-row.selected .side-rail-pin { opacity: 1; }
 .side-rail-pin:hover { color: var(--text); }
+/* A pin the analyst didn't place (a case group's folder in the folder
+   browser): the word for what pinned it, always shown, not a button. */
+.side-rail-fixed {
+  flex: 0 0 auto; align-self: center; margin: 0 6px 0 2px; padding: 0 5px;
+  border: 1px solid var(--line-2); border-radius: var(--radius-sm);
+  font-size: 10px; line-height: 15px; letter-spacing: .04em; color: var(--dim); cursor: default;
+}
 .side-rail-empty { padding: 8px; font-size: 12px; color: var(--dim); }
 /* A group with nothing in it yet says what would go there. */
 .side-rail-note { padding: 3px 8px 5px; font-size: 11.5px; line-height: 1.4; color: var(--dim); }
@@ -3515,9 +3612,18 @@ textarea:focus { border-color: var(--accent); outline: none; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .import-folder-path.unset { font-family: inherit; color: var(--dim); }
+/* The table folder the tables go in (tableFolderPicker), under the folder
+   they come from. As wide as a folder path needs, not the whole row. */
+.derived-row.import-into-row { margin-top: -2px; }
+.import-into-row .import-into-pick { flex: 0 1 320px; min-width: 0; padding: 4px 6px; text-overflow: ellipsis; }
 .import-subfolders { display: flex; align-items: center; gap: 6px; margin: -2px 0 8px 160px; font-size: 12px; color: var(--text); cursor: pointer; }
 .import-types { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 4px; }
 .import-types .btn { font-family: var(--mono); font-size: 11px; padding: 3px 8px; }
+/* How the * type's files are split, under the types it belongs to. */
+.derived-row.import-text-split { margin: -2px 0 8px; }
+.import-text-split input.import-delim-custom { flex: 0 1 200px; min-width: 90px; padding: 3px 6px; font-family: var(--mono); font-size: 12px; }
+.import-text-split.off .derived-row-label, .import-text-split.off .import-check { color: var(--dim); }
+.import-text-split .import-check:has(input:disabled) { color: var(--dim); cursor: default; }
 .derived-row.import-top { align-items: flex-start; }
 .import-top > .derived-row-label { padding-top: 4px; }
 .import-patterns { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
@@ -3540,8 +3646,8 @@ textarea:focus { border-color: var(--accent); outline: none; }
 .import-file.excluded .import-file-path { color: var(--text-dim); }
 .import-file-note { flex: 0 1 auto; max-width: 45%; font-size: 11px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* The columns a layout would leave (the table menu's Layout section,
-   buildLayoutPanel in timeframe.js), one row each. */
+/* The columns a layout would leave (the table menu's Save & copy layout
+   section, buildLayoutPanel in timeframe.js), one row each. */
 .tm-layout-preview .side-preview-rows { padding: 4px; }
 .copy-layout-cols { display: flex; flex-direction: column; gap: 1px; }
 .copy-layout-col {
@@ -3561,6 +3667,12 @@ textarea:focus { border-color: var(--accent); outline: none; }
 .side-panes.import-queue { grid-template-columns: 280px minmax(0, 1fr); }
 .import-queue .side-rail-label { font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-rail-hint.warn { color: var(--accent); }
+/* The Import window's table folder, at the foot of its queue: one choice
+   for every queued file, so it sits with the files rather than in one
+   file's pane. Captioned like the list's QUEUED above it. */
+.import-into { flex: 0 0 auto; display: flex; flex-direction: column; gap: 5px; padding-top: 8px; border-top: 1px solid var(--line); }
+.import-into-label { padding: 0 8px; font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); }
+.import-into .import-into-pick { width: 100%; min-width: 0; font-size: 12px; padding: 4px 6px; text-overflow: ellipsis; }
 .import-pane { overflow: hidden; }
 .import-pane .derived-row { margin: 6px 0; }
 .import-pane > .derived-row:first-child { margin-top: 0; }
@@ -3573,6 +3685,12 @@ textarea:focus { border-color: var(--accent); outline: none; }
 .import-pane .mb-seg button { font-size: 11.5px; padding: 3px 10px; }
 .import-check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); cursor: pointer; }
 .import-pane .derived-row input.import-depth { flex: 0 0 64px; padding: 3px 6px; }
+/* A secure log's year: four digits and the spinner. */
+.import-pane .derived-row input.import-year { flex-basis: 84px; }
+.import-year-hint { white-space: normal; }
+/* The Custom delimiter box: monospace, so " | " shows its spaces. */
+.import-pane .derived-row input.import-delim-custom { flex: 0 1 170px; min-width: 90px; padding: 3px 6px; font-family: var(--mono); font-size: 12px; }
+.import-pane .btn.import-split { font-size: 11.5px; padding: 3px 10px; }
 .import-note { margin: 2px 0 4px; line-height: 1.45; }
 .import-settings > .import-note:only-child { margin: 0; }
 .import-preview-aside { margin-left: auto; font-size: 11px; color: var(--dim); }
@@ -3611,7 +3729,12 @@ textarea:focus { border-color: var(--accent); outline: none; }
 /* A phone-narrow window: the queue goes on top as a short list of its
    own, and the pane gets the whole width under it. */
 @media (max-width: 640px) {
-  .side-panes.import-queue { grid-template-columns: minmax(0, 1fr); grid-template-rows: 150px minmax(0, 1fr); }
+  .side-panes.import-queue { grid-template-columns: minmax(0, 1fr); grid-template-rows: 190px minmax(0, 1fr); }
+  /* The table folder on one line under the list, which keeps the height
+     it had before the folder came, in the 40px added above. */
+  .import-into { flex-direction: row; align-items: center; gap: 10px; padding-top: 6px; }
+  .import-into-label { flex: 0 0 auto; }
+  .import-into .import-into-pick { flex: 1 1 auto; width: auto; }
   .import-queue .side-rail { border-right: 0; padding: 0 0 6px; border-bottom: 1px solid var(--line); }
   .import-pane .derived-row-label { flex-basis: 90px; }
   .import-file-dir { display: none; }
@@ -3699,10 +3822,48 @@ textarea:focus { border-color: var(--accent); outline: none; }
 .tm-field select:focus, .tm-input input:focus { border-color: var(--accent); outline: none; }
 .tm-input { display: flex; align-items: center; gap: 10px; }
 .tm-saved { flex: 0 0 auto; min-width: 4em; font-size: 11px; color: var(--dim); }
+/* Name & merge's Tab field: Close this tab with what closing keeps beside
+   it, the button its own width rather than the field's. */
+.tm-tab-row { display: flex; align-items: center; gap: 12px; }
+.tm-tab-row .btn { flex: 0 0 auto; }
+/* Save & copy layout (buildLayoutPanel): the default for these columns
+   on top, a short card with its own button, and copying a layout onto
+   this table under it, which takes the room that is left for its
+   preview. Each part has a heading saying which way it goes. */
+.tm-layout-head { font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); margin-bottom: 6px; }
+.tm-layout-default {
+  padding: 10px 12px; margin-bottom: 14px; border: 1px solid var(--line);
+  border-radius: var(--radius-sm); background: var(--panel-2);
+}
+.tm-layout-note { margin: 0 0 8px; font-size: 12px; line-height: 1.45; color: var(--text-dim); }
+.tm-layout-state-row { display: flex; align-items: center; gap: 12px; }
+.tm-layout-state { flex: 1 1 auto; min-width: 0; font-size: 12.5px; color: var(--text); }
+.tm-layout-state.ok { color: var(--str); }
+.tm-layout-state.ok::before { content: '✓ '; }
+.tm-layout-state.differs::before { content: '● '; color: var(--accent); }
+.tm-layout-state-row .btn { flex: 0 0 auto; }
+.table-menu-pane .tm-layout-copy { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
+.tm-layout-copy > * { flex: 0 0 auto; }
+.tm-layout-from-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.tm-layout-from-row label { flex: 0 0 auto; font-size: 12px; color: var(--text-dim); }
+.tm-layout-from-row select {
+  flex: 1 1 auto; min-width: 0; background: var(--ink); color: var(--text);
+  border: var(--border-w) solid var(--line-2); border-radius: var(--radius-sm);
+  padding: 6px 9px; font: inherit; font-size: 13px;
+}
+.tm-layout-from-row select:focus { border-color: var(--accent); outline: none; }
+.tm-layout-copy .side-preview-title { margin-top: 0; }
+.tm-layout-copy .mb-notes[hidden] { display: none; }
+.tm-layout-summary { flex: 1 1 auto; min-width: 0; color: var(--text); }
+.tm-layout-view { flex: 0 0 auto; margin-left: auto; }
+.tm-layout-view[hidden] { display: none; }
+.tm-layout-view button { font-size: 11px; padding: 3px 10px; }
 .table-menu-pane .tm-layout-preview { flex: 1 1 0; min-height: 0; }
+.tm-layout-same { margin: 2px 6px 8px; }
 .copy-layout-col.tm-changed { background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .tm-change { margin-left: auto; flex: 0 0 auto; font-family: var(--ui); font-size: 11px; color: var(--accent); }
-.table-menu-pane .tm-foot-actions { justify-content: space-between; margin-top: 10px; }
+.table-menu-pane .tm-foot-actions { justify-content: space-between; align-items: center; margin-top: 10px; }
+.tm-layout-undo { font-size: 11.5px; color: var(--dim); }
 .tm-about { margin: 0 0 6px; }
 .tm-file {
   display: flex; gap: 12px; margin-bottom: 16px; font-size: 11.5px; color: var(--dim);
@@ -3761,6 +3922,10 @@ textarea:focus { border-color: var(--accent); outline: none; }
 .side-panes.nc-panes { height: max(320px, min(440px, calc(82vh - 130px))); }
 .nc-case .confirm-input { width: 100%; min-width: 0; }
 .nc-case .dlg-pair { margin-bottom: 10px; }
+/* What the group does with the file, under its path. */
+.nc-group-note { margin: 0; font-size: 11.5px; line-height: 1.45; }
+.nc-group-note[hidden] { display: none; }
+.nc-group-note .btn { margin-left: 4px; }
 .nc-profile { border-top: 1px solid var(--line); padding-top: 12px; }
 /* A profile's own description, two lines at most; the rest is on hover. */
 .nc-about {
@@ -3808,6 +3973,19 @@ button.tables-name:not(:disabled):hover { text-decoration: underline; color: var
 .tables-num.tables-rows.some { color: color-mix(in srgb, var(--text) 62%, var(--dim)); }
 .tables-num.tables-tagged.some { color: var(--accent); }
 .tables-num.tables-notes.some { color: var(--text); }
+/* Every table has one more column than the lists that share .tables-row:
+   Imported, when each table came into the case, to the minute (the
+   seconds are on hover). Wider than the stamp, so Notes' dash beside
+   it doesn't read as part of the date. Scoped to its box so those lists,
+   the saved filters among them, keep the grid they were drawn for. */
+.tables-every .tables-head, .tables-every .tables-row { grid-template-columns: 16px minmax(0, 1fr) 70px 58px 50px 132px 26px; }
+.tables-head .tables-when-h { text-align: right; }
+.tables-when {
+  text-align: right; white-space: nowrap; overflow: hidden;
+  font-family: var(--mono); font-size: 11.5px; font-variant-numeric: tabular-nums;
+  color: color-mix(in srgb, var(--text) 62%, var(--dim));
+}
+.tables-when.none { color: var(--dim); }
 /* The ⋯ is faint until its row is under the pointer, as the Columns
    pane's controls are: fifty bright ⋯ were the loudest thing in the list. */
 .tables-row .tables-more { padding: 0 7px; font-size: 14px; line-height: 18px; opacity: .35; }
@@ -3846,7 +4024,8 @@ button.tables-name:not(:disabled):hover { text-decoration: underline; color: var
      columns of their own. The frame's own narrow rules are .list-panes'. */
   .tables-manager .tables-head, .tables-manager .tables-row { grid-template-columns: 16px minmax(0, 1fr) 62px 26px; }
   .tables-manager .tables-head .tables-sort[data-sort="tagged_row_count"], .tables-manager .tables-head .tables-sort[data-sort="note_count"],
-  .tables-manager .tables-row .tables-tagged, .tables-manager .tables-row .tables-notes { display: none; }
+  .tables-manager .tables-head .tables-sort[data-sort="imported_at"],
+  .tables-manager .tables-row .tables-tagged, .tables-manager .tables-row .tables-notes, .tables-manager .tables-row .tables-when { display: none; }
   .tables-indexes .tables-head, .tables-manager .tables-ix-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .tables-indexes .tables-head .tables-fi-h { display: none; }
   .tables-ix-row .tables-fi { grid-column: 1 / -1; }
