@@ -188,3 +188,61 @@ def test_a_merges_sql_pane_query_sorts_by_time_too(store, write_csv, dedupe):
     assert events([{"column": "When", "dir": "asc"}]) == ["iso dec", "us jan", "iso feb", "us nov"]
     assert events([{"column": "When", "dir": "desc"}]) == ["us nov", "iso feb", "us jan", "iso dec"]
     assert events([{"column": "N", "dir": "asc"}]) == ["us jan", "iso dec", "iso feb", "us nov"]
+
+
+MIXED_SEPARATORS = [["When", "Event"],
+                    ["2024-01-05 13:00:00", "one pm"],
+                    ["2024-01-05T11:00:00", "eleven"],
+                    ["2024-01-05 09:00:00", "nine"]]
+
+
+@pytest.mark.parametrize("eleven", ["2024-01-05T11:00:00", "2024-01-05T11:00:00Z", "2024-01-05 @ 11:00:00",
+                                    "2024-01-05  11:00:00", "2024-01-05\t11:00:00"])
+def test_a_column_mixing_separators_sorts_in_time_order(store, write_csv, eleven):
+    """Every value ISO-dated with a two-digit hour, but not all spelling the
+    gap between date and time alike. As text, a space sorts before a T
+    (and a tab or a second space before a digit) whatever the hour, so
+    13:00 landed before 11:00 of the same day."""
+    rows = [MIXED_SEPARATORS[0], MIXED_SEPARATORS[1], [eleven, "eleven"], MIXED_SEPARATORS[3]]
+    sid = _ingest(store, write_csv, rows)
+    assert store.get_source(sid)["columns"][0]["type"] == "datetime"
+    assert _sorted(store, sid) == ["nine", "eleven", "one pm"]
+    assert _sorted(store, sid, direction="desc") == ["one pm", "eleven", "nine"]
+    assert not store._column_index_exists(store.get_source(sid)["table_name"], "When", "sort")
+
+
+def test_a_lowercase_t_is_not_a_different_separator(store, write_csv):
+    """COLLATE NOCASE already compares t and T equal, so a column mixing
+    them keeps its text sort and its index."""
+    rows = [["When", "Event"], ["2024-01-05T13:00:00", "one pm"], ["2024-01-05t11:00:00", "eleven"],
+            ["2024-01-05", "midnight"]]
+    sid = _ingest(store, write_csv, rows)
+    src = store.get_source(sid)
+    colnames = {c["name"]: c["type"] for c in src["columns"]}
+    assert store._time_sort_columns(src, {"sort": [{"column": "When"}]}, colnames) == frozenset()
+    assert _sorted(store, sid) == ["midnight", "eleven", "one pm"]
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_a_merge_of_members_with_different_separators_sorts_in_time_order(store, write_csv, filtered):
+    """Each member uniform on its own (one writes a T, the other a space),
+    so each alone sorts fine as text, but one ORDER BY over both put every
+    row of the space member ahead of the T member's rows of the same day."""
+    t = _ingest(store, write_csv, [["When", "Event"], ["2024-01-05T11:00:00", "eleven"]], name="t")
+    sp = _ingest(store, write_csv, [["When", "Event"], ["2024-01-05 13:00:00", "one pm"],
+                                    ["2024-01-05 09:00:00", "nine"]], name="sp")
+    mid = store.create_merge("both", [t, sp])["id"]
+    filters = [{"column": "Event", "op": "not_equals", "value": "nothing"}] if filtered else []
+    assert _sorted(store, mid, filters=filters) == ["nine", "eleven", "one pm"]
+    assert _sorted(store, mid, direction="desc", filters=filters) == ["one pm", "eleven", "nine"]
+
+
+def test_a_merge_of_members_with_the_same_separator_stays_on_text(store, write_csv):
+    a = _ingest(store, write_csv, [["When", "Event"], ["2024-01-05 11:00:00", "eleven"]], name="a")
+    b = _ingest(store, write_csv, [["When", "Event"], ["2024-01-05 13:00:00", "one pm"],
+                                   ["2024-01-05", "midnight"]], name="b")
+    mid = store.create_merge("both", [a, b])["id"]
+    src = store._source_lite(mid)
+    colnames = {c["name"]: c["type"] for c in src["columns"]}
+    assert store._time_sort_columns(src, {"sort": [{"column": "When"}]}, colnames) == frozenset()
+    assert _sorted(store, mid) == ["midnight", "eleven", "one pm"]

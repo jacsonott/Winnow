@@ -995,9 +995,13 @@ see [docs/notes/README.md](README.md) for the whole set.
     (2.0 s of it TS_NORMALIZE, a Python call per row, so it is the same
     cost for every non-ISO shape). The test is `_text_sorts_by_time`:
     every value at both ends of the table (`_TIME_SORT_SAMPLE` rows by
-    rid each way) starts with a `YYYY-MM-DD` date and none has a
+    rid each way) starts with a `YYYY-MM-DD` date, none has a
     one-digit hour (`_ONE_DIGIT_HOUR_GLOB`: "2026-06-23 9:05:00" sorts
-    after "2026-06-23 10:00:00" as text). A sample, not
+    after "2026-06-23 10:00:00" as text), and all of them spell the gap
+    between date and time the same way (`_text_time_separator`: a column
+    holding "2024-01-05 13:00:00" and "2024-01-05T11:00:00" sorts every
+    space before every T of the same day, whatever the hour; t and T are
+    one separator, since COLLATE NOCASE compares them equal). A sample, not
     `_column_is_date_led`'s exact scan: that is a full read of a column
     no index may cover yet, ahead of the first sort, when the column's
     type was itself guessed from 500 rows. Both ends, so two exports
@@ -1008,7 +1012,9 @@ see [docs/notes/README.md](README.md) for the whole set.
     orders every member's rows against each other, so an ISO member and
     a US member can only meet on the normalized key. Each member is
     judged on its own column (`_member_column`), skipping members that
-    lack it or derive it.
+    lack it or derive it, and members that each pass on their own must
+    also agree on the separator: a member writing a T and one writing a
+    space are each in time order alone and not together.
   - **No sort index for such a column.** build_view leaves time-sorted
     columns out of `sort_cols`, and `_build_import_indexes` skips the
     first datetime column's index when its text is not time order: no
