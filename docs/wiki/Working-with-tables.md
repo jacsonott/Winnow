@@ -181,7 +181,7 @@ How a column sorts depends on its type:
 - Text columns sort alphabetically, ignoring case for A–Z only.
 - Datetime columns sort chronologically, whichever way the file wrote the time: `2024-01-05 13:22:01`, US-style `1/5/2024 1:22:01 PM`, day first with dashes, `05-01-2024 13:22:01`, or with a month name, `Jan 5 2024 13:22:01`. Changing a column's display format changes how it looks, not how it sorts. Rows in the same second are ordered by their fraction of a second. Cells that aren't timestamps (`N/A`, blank) sort before every timestamp in ascending order, as non-numbers do in a number column.
 
-    An ISO-style column (`2024-01-05 …`) sorts from an index, which stays fast on millions of rows, unless some of its hours are written with one digit (`2024-01-05 9:05:01`). Any other shape is read and put in time order on every sort, which takes a couple of seconds per million rows; a filtered view only pays for the rows it shows. If you sort a very large US-dated table often, a [derived datetime column](Derived-columns.md) made from it sorts as fast as an ISO one.
+    An ISO-style column (`2024-01-05 …`) sorts from an index, which stays fast on millions of rows, unless some of its hours are written with one digit (`2024-01-05 9:05:01`) or its values don't all separate the date from the time the same way (`2024-01-05 13:22:01` beside `2024-01-05T11:00:00`, or a merge of a table that writes a space with one that writes a `T`). Any other shape is read and put in time order on every sort, which takes a couple of seconds per million rows; a filtered view only pays for the rows it shows. If you sort a very large US-dated table often, a [derived datetime column](Derived-columns.md) made from it sorts as fast as an ISO one.
 
 ## The detail pane
 

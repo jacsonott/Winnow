@@ -3818,9 +3818,11 @@ class Store:
         self._histogram_widths: dict[tuple, int] = {}
         # _column_is_date_led's answers, (source_id, column) -> bool.
         self._date_led: dict[tuple[int, str], bool] = {}
-        # _text_sorts_by_time's answers, (source_id, column) -> bool. Same
-        # reasoning: a source table's values never change after import.
-        self._text_sorts_by_time_cache: dict[tuple[int, str], bool] = {}
+        # _text_time_separator's answers, (source_id, column) -> the one
+        # separator between date and time, or None when the column must
+        # sort by time. Same reasoning: a source table's values never
+        # change after import.
+        self._text_sorts_by_time_cache: dict[tuple[int, str], str | None] = {}
         self._histogram_widths_lock = threading.Lock()
         # time_histogram's answers by the ROWS a view holds rather than by
         # view id, so a sort or a filter cleared back to the whole table
@@ -12636,24 +12638,45 @@ class Store:
             return frozenset(c for c in wanted if not self._text_sorts_by_time(src, c))
         by_col = {c["name"]: c for c in src["columns"]}
         out = set()
+        seps: dict[str, set[str]] = {}
         for m in self._resolve_members(src["id"]):
             msrc, keys = m["src"], _member_keys(m["src"])
             for col in wanted:
                 own = _member_column(msrc, by_col[col], keys)
-                if (col not in out and own is not None and not self._is_derived(msrc, own)
-                        and not self._text_sorts_by_time(msrc, own)):
+                if col in out or own is None or self._is_derived(msrc, own):
+                    continue
+                sep = self._text_time_separator(msrc, own)
+                if sep is None:
                     out.add(col)
+                elif sep:
+                    seps.setdefault(col, set()).add(sep)
+        # Each member uniform on its own, but not with each other ("T" in
+        # one, a space in the other): one ORDER BY over both orders every
+        # space before every T of the same day, whatever the hour.
+        out.update(col for col, found in seps.items() if len(found) > 1)
         return frozenset(out)
 
     def _text_sorts_by_time(self, src: dict, column: str) -> bool:
         """Whether a real table's datetime column holds text that already
-        sorts in time order: every value starts with a YYYY-MM-DD date
-        (_DATE_LED_GLOB), the ISO shape EvtxECmd, MFTECmd and most tools
-        write. Those keep sorting as text, which the COLLATE NOCASE index
-        the first datetime column gets at import serves, so the common
-        case costs nothing new. A date-led value with a one-digit hour
-        (_ONE_DIGIT_HOUR_GLOB) does not count: its text order puts 9 AM
-        after 10 AM.
+        sorts in time order (_text_time_separator)."""
+        return self._text_time_separator(src, column) is not None
+
+    def _text_time_separator(self, src: dict, column: str) -> str | None:
+        """None when a real table's datetime column must sort by time, else
+        the one separator its values put between date and time, lowercased
+        ("" when no sampled value carries a time).
+
+        Text order is time order when every value starts with a YYYY-MM-DD
+        date (_DATE_LED_GLOB), the ISO shape EvtxECmd, MFTECmd and most
+        tools write, AND every value spells the gap between date and time
+        the same way. Those keep sorting as text, which the COLLATE NOCASE
+        index the first datetime column gets at import serves, so the
+        common case costs nothing new. Not counted: a date-led value with a
+        one-digit hour (_ONE_DIGIT_HOUR_GLOB), whose text order puts 9 AM
+        after 10 AM, and a column that mixes separators ("2024-01-05
+        13:00:00" beside "2024-01-05T11:00:00"), whose text order puts
+        every space before every T of the same day, whatever the hour.
+        A lowercase t is a T: COLLATE NOCASE already compares them equal.
 
         Judged on the first and last _TIME_SORT_SAMPLE rows rather than
         every row, so the answer costs two short reads by rid instead of a
@@ -12668,13 +12691,20 @@ class Store:
         cache = self._text_sorts_by_time_cache
         if key not in cache:
             ref, table, n = q(column), q(src["table_name"]), self._TIME_SORT_SAMPLE
+            sample = (f"SELECT * FROM (SELECT {ref} AS v FROM {table} ORDER BY rid LIMIT {n}) "
+                      f"UNION ALL SELECT * FROM (SELECT {ref} AS v FROM {table} ORDER BY rid DESC LIMIT {n})")
+            # The text between the date and a two-digit hour: from the 11th
+            # character up to two before the first colon after the date.
+            sep = "lower(substr(v, 11, instr(substr(v, 11), ':') - 3))"
             with self._reader() as ro:
                 odd = ro.execute(
-                    f"SELECT 1 FROM (SELECT * FROM (SELECT {ref} AS v FROM {table} ORDER BY rid LIMIT {n}) "
-                    f"UNION ALL SELECT * FROM (SELECT {ref} AS v FROM {table} ORDER BY rid DESC LIMIT {n})) "
+                    f"SELECT 1 FROM ({sample}) "
                     f"WHERE v IS NOT NULL AND v != '' AND (NOT (v GLOB ?) OR v GLOB ?) LIMIT 1",
                     (self._DATE_LED_GLOB, self._ONE_DIGIT_HOUR_GLOB)).fetchone()
-            cache[key] = odd is None
+                found = [] if odd else [r[0] for r in ro.execute(
+                    f"SELECT DISTINCT {sep} FROM ({sample}) "
+                    f"WHERE v IS NOT NULL AND instr(substr(v, 11), ':') > 3 LIMIT 2")]
+            cache[key] = None if odd or len(found) > 1 else (found[0] if found else "")
         return cache[key]
 
     def _timeline_context_branch(self, src: dict, p: dict, context: list[str], tag_clause: str,

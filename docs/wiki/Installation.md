@@ -27,8 +27,8 @@ box.
 
 Releases are published on GitHub at
 <https://github.com/jacsonott/Winnow/releases>, tagged `v0.1.0` through
-`v0.5.0` so far. Download **Source code (zip)** from the latest one and unzip
-it wherever you want Winnow to live. That folder is the install: Winnow keeps
+`v0.5.1` so far (there is no `v0.5.0`). Download **Source code (zip)** from
+the latest one and unzip it wherever you want Winnow to live. That folder is the install: Winnow keeps
 its settings, plugins and (by default) your cases inside it, which is why
 updating is done in place rather than by replacing the folder (see
 [Updating](#updating)).
@@ -437,7 +437,7 @@ Winnow afterwards.
 `python update.py --dev` syncs the install to the tip of `develop`, with the
 same backup, protected folders and rollback as a release update. It is
 unreleased code, meant for beta testers. **Settings → Updates** then shows
-the build as `Winnow 0.5.0 — develop build <commit>`, because the version
+the build as `Winnow 0.5.1 — develop build <commit>`, because the version
 number on `develop` is still the last release's. `--dev --check` shows the
 commit it would sync to, and `--dev --download-only` saves it as
 `winnow-develop-<commit>.zip`. To go back to a release, use `--rollback`, or
