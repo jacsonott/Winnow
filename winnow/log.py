@@ -1,4 +1,4 @@
-"""The in-app log: a bounded ring the UI shows from Case ▾ → Log.
+"""The in-app log: bounded rings the UI shows as one from Case ▾ → Log.
 
 Errors used to go only to the terminal Winnow was started from, which an
 analyst rarely has in front of them; server.py grew a ring for them. It
@@ -29,7 +29,11 @@ RING = 2000
 import time as _time
 BOOT = int(_time.time() * 1000)
 
+# Errors and warnings have a ring of their own: a folder of 3,000 logs
+# writes 6,000 lines to say it imported them, which pushed out the few that
+# said why a file had not.
 _ring: "collections.deque[dict]" = collections.deque(maxlen=RING)
+_problems: "collections.deque[dict]" = collections.deque(maxlen=RING)
 _lock = threading.Lock()
 _seq = 0
 _error_seq = 0
@@ -50,7 +54,7 @@ def record(level: str, message) -> int:
         _seq += 1
         if lv == "error":
             _error_seq = _seq
-        _ring.append({
+        (_ring if lv == "info" else _problems).append({
             "seq": _seq,
             "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "level": lv,
@@ -61,9 +65,13 @@ def record(level: str, message) -> int:
     return seq
 
 
+def _entries_locked() -> list[dict]:
+    return sorted([*_ring, *_problems], key=lambda e: e["seq"])
+
+
 def entries() -> list[dict]:
     with _lock:
-        return list(_ring)
+        return _entries_locked()
 
 
 def seq() -> int:
@@ -78,7 +86,7 @@ def error_seq() -> int:
 
 def marks() -> dict:
     """The three numbers the badge poll needs and nothing else — the
-    ring is 2000 entries and this is asked every 20 s per open tab."""
+    rings are 2000 entries each and this is asked every 20 s per open tab."""
     with _lock:
         return {"seq": _seq, "error_seq": _error_seq, "boot": BOOT}
 
@@ -87,7 +95,7 @@ def snapshot() -> dict:
     """What /api/log returns: the ring, the high-water seq, the seq of the
     latest error (0 if none) and the process token."""
     with _lock:
-        return {"entries": list(_ring), "seq": _seq, "error_seq": _error_seq, "boot": BOOT}
+        return {"entries": _entries_locked(), "seq": _seq, "error_seq": _error_seq, "boot": BOOT}
 
 
 def reset() -> None:
@@ -95,5 +103,6 @@ def reset() -> None:
     global _seq, _error_seq
     with _lock:
         _ring.clear()
+        _problems.clear()
         _seq = 0
         _error_seq = 0

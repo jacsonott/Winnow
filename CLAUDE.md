@@ -605,6 +605,13 @@ straight into a case, unchanged — that's the documented smoke-test flow below.
    imports) for its entire duration. Follow that pattern for any new
    long-running writer — hold the lock for one unit of committed work, not
    for a whole loop over the file.
+   **Two exceptions, both for imports of many small files** (1,000 IIS logs
+   took 463 s, plain SQLite 4): a file of 1 MB or less is one unit of work
+   (`Store._in_one_commit`), and an import's few lookups of the table it
+   just made read on the writer (`_reads_on_writer`), because every import
+   changes the schema and a pooled reader that finds it changed reads the
+   whole case's again. See docs/notes/ingest.md before adding a read or a
+   commit to an import.
 
 5. **Column names are user data.** Always run them through `store.q()` for
    quoting; never f-string a raw header into SQL. Headers get sanitised and

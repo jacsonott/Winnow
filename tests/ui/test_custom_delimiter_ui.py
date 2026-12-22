@@ -11,6 +11,8 @@ profile keeps it.
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 pytestmark = pytest.mark.ui
@@ -55,7 +57,12 @@ def fake_jobs(page, fake_route):
     def answer(route):
         sent.append(route.request.post_data_json)
         route.fulfill(status=200, content_type="application/json", body="{}")
-    with fake_route(page, "/api/ingest/jobs/path", answer):
+    def answer_many(route):   # a folder import's: every file in one request
+        files = route.request.post_data_json["files"]
+        sent.extend(files)
+        route.fulfill(status=200, content_type="application/json",
+                      body=json.dumps({"queued": list(range(len(files))), "failed": []}))
+    with fake_route(page, "/api/ingest/jobs/path", answer), fake_route(page, "/api/ingest/jobs/paths", answer_many):
         yield sent
     page.evaluate("() => { __winnow.closeModal(); __winnow.S.importQueue = []; }")
 

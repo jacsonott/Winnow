@@ -150,14 +150,14 @@ def test_the_tables_a_failed_import_kept_appear(page, api, until, tmp_path, quie
                          error="Out of disk space on D: (0 B free). Only the first table was imported.")
         route.fulfill(response=resp, json=body)
 
-    page.route("**/api/ingest/jobs", as_failed)
+    page.route("**/api/ingest/jobs*", as_failed)
     try:
         page.evaluate("""(p) => __winnow.post('/api/ingest/jobs/path', { path: p, kind: 'csv' })
                           .then(() => __winnow.startJobsPoll())""", str(path))
         page.locator(FAILED_ROW, has_text=name).wait_for()
         page.wait_for_function("(n) => __winnow.S.sources.some((s) => s.name === n)", arg=name, timeout=15_000)
     finally:
-        page.unroute("**/api/ingest/jobs")
+        page.unroute("**/api/ingest/jobs*")
         until(page, lambda: not any(j["status"] in ("running", "queued")
                                     for j in api("/api/ingest/jobs")["jobs"]),
               "the import finished", timeout=30)

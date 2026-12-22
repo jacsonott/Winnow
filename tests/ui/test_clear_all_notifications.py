@@ -1,8 +1,8 @@
 """The jobs panel's Clear all, and the two things it refuses to clear.
 
-A folder import queues one job per file. The server keeps the last
-`INGEST_JOB_KEEP` (20) finished jobs, so the pile tops out at twenty rows
-rather than one per file — and twenty ✕ clicks per folder is still twenty.
+A folder import queues one job per file. Past twenty (`MAX_FINISHED_ROWS`)
+the ones that landed are counted in one row (test_many_files_ui.py), so
+the pile tops out there rather than at one per file — and twenty ✕ clicks per folder is still twenty.
 The failures are what stay: a done row auto-dismisses after 8 s, an
 errored one never has. The header button clears the lot in one.
 
@@ -23,10 +23,9 @@ are the kind that look like bugs until you hit the case they exist for:
 The import rows here are written straight into `ingestJobs`. A real
 twenty-file import would take minutes and make the assertion about timing
 rather than about clearing; the records are the shape the poll builds
-(`pollJobs` assigns `d.jobs` wholesale), and the row each one produces is
+(`pollJobs` builds the list from `d.jobs`), and the row each one produces is
 rendered by the same `renderJobsPanel` the real thing uses. The counts
-stay at or under `INGEST_JOB_KEEP` so every state asserted here is one the
-server can actually produce.
+stay at or under `MAX_FINISHED_ROWS`, where every file has its own row.
 """
 
 from __future__ import annotations
@@ -64,9 +63,8 @@ def quiet_panel(page):
     It is survivable because pollJobs re-arms itself only while something
     is uploading, importing, or being watched for an index build, and
     this fixture leaves none of those behind. Were one to land anyway it
-    would take the rows below with it — it assigns `ingestJobs = d.jobs`
-    wholesale, a rebind, so an in-place push is simply dropped rather
-    than merged.
+    would rebind `ingestJobs`, keeping the finished rows below and
+    dropping the running ones, which the server says nothing of.
     """
     page.evaluate("""() => {
       window.__realJobs = __winnow.ingestJobs.slice();
@@ -282,9 +280,9 @@ def test_the_button_stays_reachable_under_a_long_pile(page):
     that scrolled off the top with the rows would be exactly as much work
     as the ✕s it replaces.
 
-    Twenty rows, which is `Store.INGEST_JOB_KEEP` — the most finished
-    imports the server will ever hand back, so this is the tallest pile
-    that can really happen rather than an invented one."""
+    Twenty rows, which is jobs.js's `MAX_FINISHED_ROWS` — the most the
+    panel gives a row each, so this is the tallest pile that can really
+    happen rather than an invented one."""
     _jobs(page, *[(900 + i, f"file{i}.csv", "done") for i in range(20)])
     panel = page.locator(PANEL)
     assert panel.evaluate("(e) => e.scrollHeight > e.clientHeight"), "expected the panel to overflow"

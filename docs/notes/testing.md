@@ -85,6 +85,14 @@ background ingest jobs (lifecycle, byte-progress, the queued-cancel path,
 cancel-drops-the-partial-source — driven through `ingest_csv`'s own
 `cancel` hook so the cancellation point is deterministic, not a race —
 multi-table sqlite jobs, spool deletion, close-with-running-job).
+`test_many_files.py` covers importing a folder of thousands of small
+files (docs/notes/ingest.md, "Many small files"): its load-bearing tests
+are that an import never reads through the pool, which was what made each
+file cost more than the last; that every kind, and ten files that fail,
+end up the same whether a file went in as one transaction or many; and
+that files land in the order they were queued. It asserts what was slow
+rather than how long it took. tests/ui/test_many_files_ui.py is the
+page's half: requests, toasts and rows per batch.
 `test_disk_full.py` covers a full disk (winnow/diskspace.py): each
 reader's job saying "Out of disk space" in one line (the emptiest drive
 and what became of the import, rather than a line number), logging the

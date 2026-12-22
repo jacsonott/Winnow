@@ -1608,6 +1608,11 @@ function paneRow(label, ...controls) {
   return row;
 }
 
+/* How many files a folder import queues in one request: enough that
+   thousands take a few requests, few enough that the first are importing,
+   and in the corner panel, while the rest are still being sent. */
+const QUEUE_CHUNK = 500;
+
 /* Point at a folder — a KAPE triage output or any other bulk-collection
    directory — and import every file inside that matches an extension plus
    include/exclude glob pattern set, instead of picking files one at a time
@@ -2040,51 +2045,60 @@ export async function openDirectoryImportModal(state = {}) {
         return;
       }
       // The files are already on the server's disk, so there's no upload
-      // phase — each request just *starts* a background job (milliseconds
-      // each; the semaphore in Store caps how many ingest at once) and the
-      // corner panel takes over from there.
+      // phase: they are queued as background jobs, many to a request (the
+      // semaphore in Store caps how many ingest at once), and the corner
+      // panel takes over from there.
       let ok = 0;
-      let failed = 0;
+      const failed = [];
       let pluginOk = 0;
-      for (const m of toImport) {
-        // A plugin-claimed file parses server-side through the plugin's own
-        // endpoint — synchronous, since the jobs pipeline only knows the
-        // built-in kinds. A scan-matched extension no loaded plugin claims
-        // falls through to the delimited parser, the pre-plugin behavior.
-        const fmt = m.kind === 'plugin' ? pluginFormatFor(m.path) : null;
-        // Reproduce the on-disk tree in the sidebar: the file's basename is
-        // the table name, and its nested directory (posix, "" at the scan
-        // root) becomes the folder the server files it under. This replaces
-        // the old behaviour of stuffing the whole rel_path into the name.
+      // Reproduce the on-disk tree in the sidebar: the file's basename is
+      // the table name, and its nested directory (posix, "" at the scan
+      // root) becomes the folder the server files it under. This replaces
+      // the old behaviour of stuffing the whole rel_path into the name.
+      const placed = (m) => {
         const slash = m.rel_path.lastIndexOf('/');
-        const base = slash === -1 ? m.rel_path : m.rel_path.slice(slash + 1);
-        const folder_path = slash === -1 ? '' : m.rel_path.slice(0, slash);
+        return { path: m.path, name: m.rel_path.slice(slash + 1), folder_path: slash === -1 ? '' : m.rel_path.slice(0, slash) };
+      };
+      // A plugin-claimed file parses server-side through the plugin's own
+      // endpoint — synchronous, since the jobs pipeline only knows the
+      // built-in kinds. A scan-matched extension no loaded plugin claims
+      // falls through to the delimited parser, the pre-plugin behavior.
+      const forPlugin = [];
+      const files = [];
+      for (const m of toImport) {
+        const fmt = m.kind === 'plugin' ? pluginFormatFor(m.path) : null;
+        if (fmt) forPlugin.push([m, fmt]);
+        // An other-text file with a delimiter set: delimited, split on it.
+        else if (m.kind === 'text' && st.textDelimiter) files.push({ ...placed(m), kind: 'csv', delimiter: st.textDelimiter, has_header: st.textHeader });
+        else files.push({ ...placed(m), kind: ['json', 'plaso', 'text', 'iis', 'kv', 'utmp', 'bodyfile', 'secure'].includes(m.kind) ? m.kind : 'csv' });
+      }
+      const relPath = new Map(toImport.map((m) => [m.path, m.rel_path]));
+      for (let i = 0; i < files.length; i += QUEUE_CHUNK) {
+        const chunk = files.slice(i, i + QUEUE_CHUNK);
         try {
-          if (fmt) {
-            toast(`Importing ${m.rel_path}…`, 60000);
-            await post('/api/ingest/plugin/path', {
-              path: m.path, name: base, folder_path, folder_id, format_id: fmt.id, options: defaultPluginOptions(fmt),
-            });
-            pluginOk++;
-          } else if (m.kind === 'text' && st.textDelimiter) {
-            // An other-text file with a delimiter set: delimited, split on it.
-            await post('/api/ingest/jobs/path', {
-              path: m.path, name: base, folder_path, folder_id, kind: 'csv', delimiter: st.textDelimiter, has_header: st.textHeader,
-            });
-          } else {
-            await post('/api/ingest/jobs/path', { path: m.path, name: base, folder_path, folder_id, kind: ['json', 'plaso', 'text', 'iis', 'kv', 'utmp', 'bodyfile', 'secure'].includes(m.kind) ? m.kind : 'csv' });
-          }
-          ok++;
+          const r = await post('/api/ingest/jobs/paths', { files: chunk, folder_id });
+          ok += r.queued.length;
+          failed.push(...r.failed.map((f) => [relPath.get(f.path), f.error]));
         } catch (e) {
-          failed++;
-          toast(`Could not queue ${m.rel_path}: ` + e.message, 6000);
+          failed.push(...chunk.map((f) => [relPath.get(f.path), e.message]));
         }
+        startJobsPoll();
+      }
+      for (const [m, fmt] of forPlugin) {
+        try {
+          toast(`Importing ${m.rel_path}…`, 60000);
+          await post('/api/ingest/plugin/path', { ...placed(m), folder_id, format_id: fmt.id, options: defaultPluginOptions(fmt) });
+          ok++;
+          pluginOk++;
+        } catch (e) { failed.push([m.rel_path, e.message]); }
       }
       if (folder_id != null) revealFolder(folder_id);
       if (pluginOk) await loadSources(); // sync plugin imports don't announce themselves through a job
       startJobsPoll();
       $('modal').hidden = true;
-      toast(`Queued ${ok} import${ok === 1 ? '' : 's'}${failed ? ` — ${failed} failed to queue` : ''} — progress in the corner panel`, 4000);
+      toast(`Queued ${ok.toLocaleString()} import${ok === 1 ? '' : 's'}`
+        + (failed.length ? ` — ${failed.length.toLocaleString()} failed to queue (${failed[0][0]}: ${failed[0][1]})` : '')
+        + ' — progress in the corner panel', failed.length ? 8000 : 4000);
     });
     importBtn.style.marginLeft = 'auto';
     actions.append(saveBtn, deleteBtn, importBtn, cancelBtn);

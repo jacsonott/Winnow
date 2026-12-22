@@ -133,14 +133,28 @@ function downloadText(text, filename, type) {
 
 /* Scan of just-imported sources, for the jobs.js import hook: every
    indicator against those tables only. Exported for that hook; the tab
-   refreshes itself when the job lands. */
+   refreshes itself when the job lands.
+
+   One at a time. A scan started while another runs takes over what that
+   one had left AND what it had done (Store.start_watchlist_scan_job), so
+   with files landing faster than they are scanned, each landing began the
+   whole batch again. Tables that land meanwhile wait and go together. */
+let importScan = null;       // the loop below while it runs; a case switch ends it
+let importedSince = [];
 export async function scanWatchlistForSources(sourceIds) {
   if (!sourceIds || !sourceIds.length) return;
+  importedSince.push(...sourceIds);
+  if (importScan) return;
+  const loop = {};
+  importScan = loop;
   try {
-    const wl = await api('/api/watchlist');
-    if (!wl.length) return;            // nothing to scan for
-    await runScan({ sourceIds });
-  } catch { /* best effort */ }
+    while (importScan === loop && importedSince.length) {
+      const ids = importedSince;
+      importedSince = [];
+      const wl = await api('/api/watchlist');
+      if (wl.length) await runScan({ sourceIds: ids });   // else nothing to scan for
+    }
+  } catch { importedSince = []; /* best effort */ } finally { if (importScan === loop) importScan = null; }
 }
 
 /* Whether a scan is running — the shutdown guard's list (jobs.js
@@ -1129,6 +1143,10 @@ export function resetWatchlist() {
   scanning.clear();
   collapsed.clear();
   stopScanPoll();
+  // Its promise never settles once the poll stops, so the import hook's
+  // loop is let go of here rather than waited out.
+  importScan = null;
+  importedSince = [];
 }
 
 export async function showWatchlistTab() {

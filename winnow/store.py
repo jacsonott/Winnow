@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import calendar
 import codecs
+import collections
 import concurrent.futures
 import contextlib
 import copy
@@ -1792,6 +1793,28 @@ def _rename_in_layout(payload: dict, olds: set[str], new: str, new_is_live: bool
     return json.dumps(payload, sort_keys=True) != before
 
 
+class _WriterConnection(sqlite3.Connection):
+    """Store.db. `with self.db:` is how every write in the Store commits,
+    and that is all this changes: while `held`, leaving such a block
+    commits nothing, so that everything a small import writes can land in
+    one transaction (Store._in_one_commit, which holds the writer lock the
+    whole time and commits or rolls back the lot).
+
+    A block that raised can't have only its own half undone then, so it is
+    noted in `broken` and the holder rolls everything back, even when the
+    code around the block swallowed the error."""
+
+    held = False
+    broken = False
+
+    def __exit__(self, exc_type, exc, tb):
+        if not self.held:
+            return super().__exit__(exc_type, exc, tb)
+        if exc_type is not None:
+            self.broken = True
+        return False
+
+
 def _no_dq_strings(conn: sqlite3.Connection) -> sqlite3.Connection:
     """Turn off SQLite's double-quoted-string fallback on a connection
     that runs Winnow's own SQL, where it can only ever hide a bug: every
@@ -2161,13 +2184,25 @@ def infer_type(values: Iterable[str]) -> str:
     column is one where at least 80% of the non-blank cells look like
     timestamps. Anything else is text, including a sample with nothing in
     it (Store._type_past_sample looks further for those)."""
-    vals = [v for v in values if v not in (None, "")]
-    if not vals:
+    # Each distinct value once, with how often it came: a log's columns
+    # repeat themselves (one server, two methods, five status codes), and
+    # testing all 500 cells of 15 columns was half the time a small file
+    # took to import.
+    counts = collections.Counter(values)
+    counts.pop(None, None)
+    counts.pop("", None)
+    if not counts:
         return "text"
-    said = [v for v in vals if _has_value(v)]
-    if said and all(NUM_RE.match(v) for v in said):
-        return "number"
-    if sum(1 for v in vals if DATE_RE.match(v)) >= max(1, int(len(vals) * 0.8)):
+    said = False
+    for v in counts:
+        if _has_value(v):
+            if not NUM_RE.match(v):
+                break
+            said = True
+    else:
+        if said:
+            return "number"
+    if sum(n for v, n in counts.items() if DATE_RE.match(v)) >= max(1, int(sum(counts.values()) * 0.8)):
         return "datetime"
     return "text"
 
@@ -3591,6 +3626,11 @@ def reads_gzipped(method):
 
 class Store:
     FTS_BUILD_CONCURRENCY = 2  # trigram builds are CPU/writer-bound; more just thrash
+    # Once this many tables have a search index, a table of no more than
+    # FTS_SMALL_ROWS rows is not given one on Winnow's own account
+    # (_index_not_worth_it has why, and what was measured).
+    FTS_MANY_TABLES = 200
+    FTS_SMALL_ROWS = 2_000
 
     def __init__(self, path: str, default_tags: list[tuple] | None = None):
         try:
@@ -3633,7 +3673,7 @@ class Store:
         self.path = path
         self._default_tags = default_tags or DEFAULT_TAGS
         self.lock = threading.RLock()
-        self.db = _no_dq_strings(sqlite3.connect(path, check_same_thread=False))
+        self.db = _no_dq_strings(sqlite3.connect(path, check_same_thread=False, factory=_WriterConnection))
         self.db.row_factory = sqlite3.Row
         self.db.create_function("REGEXP", 2, _regexp, deterministic=True)
         self.db.create_function("DAY_BUCKET", 1, _day_bucket, deterministic=True)
@@ -3844,6 +3884,9 @@ class Store:
         self._index_threads: dict[tuple[int, str, str], _QueuedBuild] = {}
         # Where _build_batch collects the builds its block asks for.
         self._batch = threading.local()
+        # Set on a thread whose _reader() blocks read on the writer
+        # connection for now (_reads_on_writer).
+        self._reading = threading.local()
         # Caps how many trigram builds run at once. A broad action — a
         # search-all sweep over a case with many unindexed sources — calls
         # _ensure_fts_building for every one of them, and each build holds
@@ -3897,7 +3940,18 @@ class Store:
         self._ingest_jobs: dict[int, dict] = {}
         self._ingest_jobs_lock = threading.Lock()
         self._ingest_job_seq = 0
-        self._ingest_sem = threading.Semaphore(self.MAX_CONCURRENT_INGESTS)
+        # Counts jobs as they finish (finished_no), from the clock rather
+        # than from 0: a page left open across a restart asks for what came
+        # after a number the process before this one gave it.
+        self._ingest_jobs_finished = time.time_ns() // 1_000_000
+        self._ingest_jobs_prune_at = 0.0
+        self._ingest_waiting: collections.deque[dict] = collections.deque()
+        self._ingest_running = 0
+        # The imports started that have no table yet, oldest first, and this
+        # thread's own (_wait_for_place).
+        self._placeless: list[int] = []
+        self._place_taken = threading.Condition(self._ingest_jobs_lock)
+        self._importing = threading.local()
         # Synchronous copies that build a source batch by batch on the
         # request's own thread (save_view_as_source), keyed by the new
         # source id: {"cancelled", "done" (an Event), "name"}, under the
@@ -4242,6 +4296,28 @@ class Store:
             return
         self._start_fts_builds([source_id])
 
+    @classmethod
+    def _index_not_worth_it(cls, row_count: int, indexed: int) -> bool:
+        """Whether a table of `row_count` rows should go without a search
+        index in a case where `indexed` tables have one. Only small tables
+        in a case with a great many of them: a folder of 3,000 IIS logs.
+
+        A search index is five more tables and a view in the case's schema,
+        and every connection reads the whole schema again after any change
+        to it. SQLite's cost for that grows with the SQUARE of the number
+        of search indexes: 9 ms with 200 of them, 150 ms with 1,000, 0.8 s
+        with 2,000, on every reader, each time a table is imported or a
+        column indexed. What it buys on a table this small is nothing an
+        analyst could notice: Contains on 3,900 IIS rows took 1 ms with the
+        index and 3 ms without. Nor on a merge of 1,000 such tables (407k
+        rows): 0.3 to 1.3 s with an index on each, 0.45 to 1.2 s with none.
+        And each index is about 256 KB of case file for a log that may be
+        10 KB.
+
+        A bigger table is always indexed, and so is any table the analyst
+        asks for by name (start_search_index)."""
+        return row_count <= cls.FTS_SMALL_ROWS and indexed >= cls.FTS_MANY_TABLES
+
     @contextlib.contextmanager
     def _build_batch(self) -> Iterator[None]:
         """Collects the background builds the block's _ensure_* calls ask
@@ -4268,9 +4344,11 @@ class Store:
         self._start_index_builds(builds["index"])
         self._start_fts_builds(builds["fts"])
 
-    def _start_fts_builds(self, source_ids: list[int]) -> None:
+    def _start_fts_builds(self, source_ids: list[int], *, asked: bool = False) -> None:
         """_ensure_fts_building for each of `source_ids`, built in turn by as
-        many workers as may build at once (FTS_BUILD_CONCURRENCY)."""
+        many workers as may build at once (FTS_BUILD_CONCURRENCY). `asked`:
+        the analyst asked for these, so a small table gets its index too
+        (_index_not_worth_it)."""
         with self._threads_lock:
             todo = [sid for sid in dict.fromkeys(source_ids)
                     if not (sid in self._fts_threads and self._fts_threads[sid].is_alive())]
@@ -4281,14 +4359,19 @@ class Store:
         # site runs outside any writer transaction (ingest fires it after
         # its final commit), so committed state is exactly what to check.
         with self._reader() as ro:
-            ready = {sid for (sid,) in ro.execute("SELECT id FROM sources WHERE has_fts=1")}
-        todo = [sid for sid in todo if sid not in ready]
+            rows = dict(ro.execute("SELECT id, row_count FROM sources WHERE has_fts=0"))
+            indexed = ro.execute("SELECT COUNT(*) FROM sources WHERE has_fts=1").fetchone()[0]
+        todo = [sid for sid in todo if sid in rows]
         with self._threads_lock:
             jobs = []
+            indexed += sum(1 for sid, t in self._fts_threads.items() if sid in rows and t.is_alive())
             for sid in todo:
                 existing = self._fts_threads.get(sid)
                 if existing and existing.is_alive():
                     continue
+                if not asked and self._index_not_worth_it(rows[sid], indexed):
+                    continue
+                indexed += 1
                 self._fts_threads[sid] = _QueuedBuild()
                 jobs.append((sid, self._fts_threads[sid]))
         workers = min(len(jobs), self.FTS_BUILD_CONCURRENCY)
@@ -4324,7 +4407,8 @@ class Store:
             raise ValueError("A merge has no search index of its own — it uses its tables'")
         with self._reader() as ro:
             self._source_lite_on(ro, source_id)
-        self._ensure_fts_building(source_id)
+        if self.search_index_supported():
+            self._start_fts_builds([source_id], asked=True)
         with self._reader() as ro:
             ready = bool(self._source_lite_on(ro, source_id).get("has_fts"))
         return {"ready": ready, "building": self._is_fts_building(source_id),
@@ -5109,10 +5193,11 @@ class Store:
             copies = list(self._subset_copies.values())
             for c in copies:
                 c["cancelled"] = True
+        # The ones still waiting are started in turn as well, each to find
+        # itself cancelled: that is what removes an upload's spooled copy.
         for j in jobs:
-            t = j.get("thread")
-            if t and t is not threading.current_thread() and t.is_alive():
-                t.join(15)
+            if j["thread"] is not threading.current_thread():
+                j["ended"].wait(15)
         # The open-time typing pass reads on a reader of its own and writes
         # one UPDATE per column; `_closing` interrupts its scan at the next
         # progress tick, and a column it hadn't reached stays NULL for the
@@ -5286,6 +5371,30 @@ class Store:
         return ro
 
     @contextlib.contextmanager
+    def _reads_on_writer(self) -> Iterator[None]:
+        """For the block, this thread's _reader() reads on self.db, taking
+        self.lock for each read, instead of on the pool. For the end of an
+        import, whose few short lookups are of the table it just made.
+
+        Every table an import makes changes the case's schema, and a
+        connection that finds the schema changed reads all of it again:
+        every table, index and view in the case, before it answers
+        anything. The writer made the change, so it alone doesn't. An
+        import asks about seven questions once its rows are in, and on the
+        pool each cost a reload of a schema that every earlier file had
+        made bigger: 1,000 small IIS logs took 463 s, and the last hundred
+        of them 85 s of that, where the first took 7.
+
+        Not for anything long, nor for a block that yields to a caller:
+        a read here holds up every write (invariant #4)."""
+        before = getattr(self._reading, "on_writer", False)
+        self._reading.on_writer = True
+        try:
+            yield
+        finally:
+            self._reading.on_writer = before
+
+    @contextlib.contextmanager
     def _reader(self) -> Iterator[sqlite3.Connection]:
         """Checkout/return for the read-only pool. Every pure-read path
         (fetch_rows, tag_positions, group_summary, exports, search counts,
@@ -5324,6 +5433,10 @@ class Store:
         Checked-out connections are counted, so that close() can wait for
         them to come back: one still open when the writer closes keeps
         SQLite from tidying the -wal and -shm away (see close())."""
+        if getattr(self._reading, "on_writer", False):
+            with self.lock:
+                yield self.db
+            return
         with self._reader_lock:
             # A store whose case has been closed under a request in flight
             # (a case switch, with two browsers on one server) must fail
@@ -5617,7 +5730,15 @@ class Store:
         corruption, not just losing the in-flight write) — this case file
         is the durable artifact and holds tags/notes/sessions that aren't
         re-derivable from the source, unlike a throwaway temp database
-        where that risk would be easy to accept."""
+        where that risk would be easy to accept.
+
+        Inside _in_one_commit this does nothing: that has set it already,
+        and SQLite refuses the pragma inside a transaction."""
+        with self.lock:
+            held = self.db.held
+        if held:
+            yield
+            return
         with self.lock, self.db:
             self.db.execute("PRAGMA synchronous=OFF")
         try:
@@ -5820,7 +5941,8 @@ class Store:
         # placeholder columns=[] forever.
         types = [infer_type([r[i] for r in sample]) for i in range(ncols)] if sample else ["text"] * ncols
         given = _given_types(column_types, ncols)
-        types = self._type_past_sample(table, cols, types, sample, fixed=given)
+        with self._reads_on_writer():
+            types = self._type_past_sample(table, cols, types, sample, fixed=given)
         types = [given.get(i, t) for i, t in enumerate(types)]
         colmeta = [{"name": c, "type": t} for c, t in zip(cols, types)]
         decoded = _encoding_report(encoding, _cp1252_fallback_count() - fallback0)
@@ -5829,18 +5951,8 @@ class Store:
         if error is not None:
             raise self._settle_failed_ingest(source_id, total, error)
 
-        if total:
-            self._build_import_indexes(source_id)
-        if build_fts and total:
-            # Backgrounded, not built inline: the trigram index takes real
-            # time to build (see build_fts) and ingest_csv should return as
-            # soon as rows are typed/committed so the analyst can start
-            # browsing immediately — has_fts is 0 in the returned record
-            # until the background build finishes.
-            self._ensure_fts_building(source_id)
-
+        rec = self._land_import(source_id, total, build_fts)
         elapsed = time.time() - t0
-        rec = self.get_source(source_id)
         rec["elapsed_sec"] = round(elapsed, 2)
         rec["rows_per_sec"] = int(total / elapsed) if elapsed > 0 else 0
         rec["ragged_rows"] = ragged
@@ -5946,12 +6058,8 @@ class Store:
         self._finish_source_columns(source_id, colmeta, decoded, name)
         if error is not None:
             raise self._settle_failed_ingest(source_id, total, error)
-        if total:
-            self._build_import_indexes(source_id)
-        if build_fts and total:
-            self._ensure_fts_building(source_id)
+        rec = self._land_import(source_id, total, build_fts)
         elapsed = time.time() - t0
-        rec = self.get_source(source_id)
         rec["elapsed_sec"] = round(elapsed, 2)
         rec["rows_per_sec"] = int(total / elapsed) if elapsed > 0 else 0
         rec["ragged_rows"] = 0
@@ -6214,8 +6322,9 @@ class Store:
         types = [t or (infer_type([r[i] for r in sample]) if sample else "text")
                  for i, t in enumerate(plan["types"])]
         given = {i: column_types[c] for i, c in enumerate(cols) if c in (column_types or {})}
-        types = self._type_past_sample(table, cols, types, sample,
-                                       fixed={i for i, t in enumerate(plan["types"]) if t} | set(given))
+        with self._reads_on_writer():
+            types = self._type_past_sample(table, cols, types, sample,
+                                           fixed={i for i, t in enumerate(plan["types"]) if t} | set(given))
         types = [given.get(i, t) for i, t in enumerate(types)]
         colmeta = [{"name": c, "type": t} for c, t in zip(cols, types)]
         decoded = _encoding_report(encoding, _cp1252_fallback_count() - fallback0)
@@ -6226,12 +6335,8 @@ class Store:
                                 "power loss). The text either side of each run was imported.")
         if error is not None:
             raise self._settle_failed_ingest(source_id, total, error)
-        if total:
-            self._build_import_indexes(source_id)
-        if build_fts and total:
-            self._ensure_fts_building(source_id)
+        rec = self._land_import(source_id, total, build_fts)
         elapsed = time.time() - t0
-        rec = self.get_source(source_id)
         rec["elapsed_sec"] = round(elapsed, 2)
         rec["rows_per_sec"] = int(total / elapsed) if elapsed > 0 else 0
         rec["ragged_rows"] = stats.get("ragged", 0)
@@ -6364,12 +6469,14 @@ class Store:
         indexes of columns whose type was given rather than inferred (a
         reader's declared type, the analyst's choice in the import
         preview); they are never looked at."""
+        if len(sample) < SAMPLE_ROWS:
+            return types   # the sample was the whole table
         fixed = set(fixed)
         empty = [i for i in range(len(cols))
                  if i not in fixed and types[i] == "text"
                  and not any(i < len(r) and _has_value(r[i]) for r in sample)]
-        if not empty or len(sample) < SAMPLE_ROWS:
-            return types   # nothing to look for, or the sample was the whole table
+        if not empty:
+            return types   # nothing to look for
         with self._reader() as ro:
             last = ro.execute(f"SELECT MAX(rid) FROM {q(table)}").fetchone()[0] or 0
             span = last - SAMPLE_ROWS
@@ -6413,6 +6520,104 @@ class Store:
             wlog.record("warn", f"{name}: {decoded['cp1252_bytes']:,} byte(s) were not valid UTF-8 "
                                 "and were read as Windows-1252")
 
+    def _land_import(self, source_id: int, total: int, build_fts: bool) -> dict:
+        """The end of every import, once the rows are in and the columns
+        typed: the import's own indexes, the search index asked for, and
+        the table's record, which is returned.
+
+        The search index is built in the background, not here: it takes
+        real time (see build_fts), and an import should return as soon as
+        its rows are typed and committed so the analyst can start browsing.
+        has_fts is 0 in the returned record until that build finishes."""
+        with self._reads_on_writer():
+            if total:
+                self._build_import_indexes(source_id)
+            if build_fts and total:
+                self._ensure_fts_building(source_id)
+            return self.get_source(source_id)
+
+    # An import job reading a file no bigger than this writes everything in
+    # one transaction (_in_one_commit). It is parsed with the writer lock
+    # held, so this is also what bounds how long a tag click can wait for
+    # one: about 60 ms of parsing.
+    ONE_COMMIT_MAX_BYTES = 1 << 20
+    # The readers that take one file whole; a SQLite file or a workbook is
+    # several tables, and a Plaso file is never small.
+    ONE_COMMIT_KINDS = ("csv", "text", "json", "iis", "kv", "utmp", "bodyfile", "secure")
+
+    def _fits_one_commit(self, path: str) -> bool:
+        """Whether a file is small enough for _in_one_commit. Reads it as
+        well, so that the import then does so from the system's cache: on a
+        network share or a USB drive the first read is the slow part, and
+        it would hold up every tag and note until it was done."""
+        try:
+            if os.path.getsize(path) > self.ONE_COMMIT_MAX_BYTES:
+                return False
+            with open(path, "rb") as f:
+                f.read()
+            return True
+        except OSError:
+            return False   # the reader will say what is wrong with it
+
+    def _in_one_commit(self, run: Callable[[], Any]) -> Any:
+        """run()'s result, with everything it wrote in one transaction.
+
+        An import commits a dozen times: the table, its rows, its column
+        types, each index, its folder, its tab. That is nothing beside a
+        big file and most of the work of a small one, since every commit
+        writes whole 64 KB pages and the same few of them (the schema's,
+        sources') each time. A folder of 3,000 IIS logs is 36,000 commits
+        that way.
+
+        The dozen commits exist so that a file that fails part way keeps
+        what it had read, and that is not given up: when anything goes
+        wrong here, all of it is rolled back and run() is called again to
+        commit as it goes, and it fails the way it always did. A cancel
+        is only rolled back, since a cancelled import leaves nothing
+        anyway. So run() has to be safe to call twice."""
+        with self.lock:
+            self._take_place()
+            if self.db.in_transaction:
+                return run()   # someone else's transaction, not this one's to commit
+            try:
+                # The search index builds wait for the commit: they run on
+                # threads of their own, and would find no such table.
+                with self._reads_on_writer(), self._build_batch(), self._ingest_synchronous_off():
+                    # A SAVEPOINT rather than BEGIN: opened outside a
+                    # transaction it is one, and its RELEASE is refused if
+                    # SQLite rolled that back itself (a full disk) and a
+                    # later statement began another.
+                    self.db.execute("SAVEPOINT one_commit")
+                    self.db.held, self.db.broken = True, False
+                    try:
+                        out = run()
+                        if self.db.broken:
+                            raise sqlite3.OperationalError("a write inside the import failed")
+                        self.db.execute("RELEASE one_commit")
+                        return out
+                    except BaseException:
+                        if self.db.in_transaction:
+                            self.db.rollback()
+                        self._forget_rolled_back_sources()
+                        raise
+                    finally:
+                        self.db.held = False
+            except IngestCancelled:
+                raise
+            except Exception:  # noqa: BLE001 — run() raises it again below, if it still fails
+                pass
+        return run()
+
+    def _forget_rolled_back_sources(self) -> None:
+        """Drop what is remembered about tables whose import was just rolled
+        back. Their ids were rolled back with them, so the next import is
+        given the same ones. Caller holds self.lock."""
+        row = self.db.execute("SELECT seq FROM sqlite_sequence WHERE name='sources'").fetchone()
+        newest = row[0] if row else 0
+        for cache in (self._date_led, self._text_sorts_by_time_cache):
+            for key in [k for k in list(cache) if k[0] > newest]:
+                cache.pop(key, None)
+
     def _commit_ingest_batch(self, insert_sql: str, batch: list[tuple], source_id: int, total: int,
                              also: tuple[str, list[tuple]] | None = None,
                              op_token: str | None = None) -> int:
@@ -6430,6 +6635,7 @@ class Store:
                 self.db.executemany(also[0], also[1])
             total += len(batch)
             self.db.execute("UPDATE sources SET row_count=? WHERE id=?", (total, source_id))
+        self._take_place()
         return total
 
     def _commit_parsed_batch(self, insert_sql: str, batch: list, source_id: int, total: int) -> int:
@@ -6663,7 +6869,8 @@ class Store:
             cleanup()
 
         types = [infer_type([r[i] for r in sample]) for i in range(ncols)] if sample else ["text"] * ncols
-        types = self._type_past_sample(dest_table, cols, types, sample)
+        with self._reads_on_writer():
+            types = self._type_past_sample(dest_table, cols, types, sample)
         colmeta = [{"name": c, "type": t} for c, t in zip(cols, types)]
         for i, digits in subsecond.items():
             if digits and colmeta[i]["type"] == "datetime":
@@ -6674,13 +6881,8 @@ class Store:
         if error is not None:
             raise self._settle_failed_ingest(source_id, total, error)
 
-        if total:
-            self._build_import_indexes(source_id)
-        if build_fts and total:
-            self._ensure_fts_building(source_id)
-
+        rec = self._land_import(source_id, total, build_fts)
         elapsed = time.time() - t0
-        rec = self.get_source(source_id)
         rec["elapsed_sec"] = round(elapsed, 2)
         rec["rows_per_sec"] = int(total / elapsed) if elapsed > 0 else 0
         rec["undecodable_values"] = undecodable[0]
@@ -6767,13 +6969,8 @@ class Store:
         if error is not None:
             raise self._settle_failed_ingest(source_id, total, error)
 
-        if total:
-            self._build_import_indexes(source_id)
-        if build_fts and total:
-            self._ensure_fts_building(source_id)
-
+        rec = self._land_import(source_id, total, build_fts)
         elapsed = time.time() - t0
-        rec = self.get_source(source_id)
         rec["elapsed_sec"] = round(elapsed, 2)
         rec["rows_per_sec"] = int(total / elapsed) if elapsed > 0 else 0
         return rec
@@ -6859,13 +7056,8 @@ class Store:
             wlog.record("warn", f"{name}: the last {torn:,} byte{'s' if torn != 1 else ''} are not a whole "
                                 f"{lay.size}-byte login record (a write cut short) — left out")
 
-        if total:
-            self._build_import_indexes(source_id)
-        if build_fts and total:
-            self._ensure_fts_building(source_id)
-
+        rec = self._land_import(source_id, total, build_fts)
         elapsed = time.time() - t0
-        rec = self.get_source(source_id)
         rec["elapsed_sec"] = round(elapsed, 2)
         rec["rows_per_sec"] = int(total / elapsed) if elapsed > 0 else 0
         rec["torn_bytes"] = torn
@@ -7027,7 +7219,8 @@ class Store:
             rows_iter.close()
 
         types = [infer_type([r[i] for r in sample]) for i in range(ncols)] if sample else ["text"] * ncols
-        types = self._type_past_sample(dest_table, cols, types, sample)
+        with self._reads_on_writer():
+            types = self._type_past_sample(dest_table, cols, types, sample)
         colmeta = [{"name": c, "type": t} for c, t in zip(cols, types)]
         with self.lock, self.db:
             self.db.execute("UPDATE sources SET columns=? WHERE id=?", (json.dumps(colmeta), source_id))
@@ -7035,13 +7228,8 @@ class Store:
         if error is not None:
             raise self._settle_failed_ingest(source_id, total, error)
 
-        if total:
-            self._build_import_indexes(source_id)
-        if build_fts and total:
-            self._ensure_fts_building(source_id)
-
+        rec = self._land_import(source_id, total, build_fts)
         elapsed = time.time() - t0
-        rec = self.get_source(source_id)
         rec["elapsed_sec"] = round(elapsed, 2)
         rec["rows_per_sec"] = int(total / elapsed) if elapsed > 0 else 0
         rec["ragged_rows"] = ragged
@@ -7228,7 +7416,8 @@ class Store:
                     error.__cause__ = e
 
         types = [infer_type([r[i] for r in sample]) for i in range(ncols)] if sample else ["text"] * ncols
-        types = self._type_past_sample(table, cols, types, sample)
+        with self._reads_on_writer():
+            types = self._type_past_sample(table, cols, types, sample)
         colmeta = [{"name": c, "type": t} for c, t in zip(cols, types)]
         decoded = _encoding_report(sniff_text_encoding(path), _cp1252_fallback_count() - fallback0)
         self._finish_source_columns(source_id, colmeta, decoded, name)
@@ -7236,13 +7425,8 @@ class Store:
         if error is not None:
             raise self._settle_failed_ingest(source_id, total, error)
 
-        if total:
-            self._build_import_indexes(source_id)
-        if build_fts and total:
-            self._ensure_fts_building(source_id)
-
+        rec = self._land_import(source_id, total, build_fts)
         elapsed = time.time() - t0
-        rec = self.get_source(source_id)
         rec["elapsed_sec"] = round(elapsed, 2)
         rec["rows_per_sec"] = int(total / elapsed) if elapsed > 0 else 0
         rec["bad_records"] = bad["count"]
@@ -7357,7 +7541,8 @@ class Store:
 
         types = [infer_type([r[i] for r in sample]) for i in range(ncols)] if sample else ["text"] * ncols
         given = _given_types(column_types, ncols)
-        types = self._type_past_sample(table, cols, types, sample, fixed=given)
+        with self._reads_on_writer():
+            types = self._type_past_sample(table, cols, types, sample, fixed=given)
         types = [given.get(i, t) for i, t in enumerate(types)]
         colmeta = [{"name": c, "type": t} for c, t in zip(cols, types)]
         with self.lock, self.db:
@@ -7368,13 +7553,8 @@ class Store:
             # had the no-husk rule); a full disk still takes the table.
             raise self._settle_failed_ingest(source_id, total, error, drop_empty=False)
 
-        if total:
-            self._build_import_indexes(source_id)
-        if build_fts and total:
-            self._ensure_fts_building(source_id)
-
+        rec = self._land_import(source_id, total, build_fts)
         elapsed = time.time() - t0
-        rec = self.get_source(source_id)
         rec["elapsed_sec"] = round(elapsed, 2)
         rec["rows_per_sec"] = int(total / elapsed) if elapsed > 0 else 0
         rec["ragged_rows"] = ragged
@@ -7599,6 +7779,12 @@ class Store:
 
     MAX_CONCURRENT_INGESTS = 2  # parse work is CPU-bound; more just thrash
     INGEST_JOB_KEEP = 20        # finished jobs kept for the UI panel
+    # ... and any that finished more recently than this, however many: a
+    # folder of small logs finishes hundreds between two polls of a window
+    # in the background (a browser lets its timers run once a minute), and
+    # one dropped unseen is a failure nobody is told about and a table
+    # never scanned against the watchlist.
+    INGEST_JOB_KEEP_SEC = 600
 
     def start_ingest_job(self, kind: str, path: str, *, name: str | None = None,
                          options: dict | None = None, delete_after: bool = False,
@@ -7704,20 +7890,44 @@ class Store:
                 "cancelled": False,
                 "started_at": time.time(),
                 "finished_at": None,
+                # Its place in the order jobs finished, for list_ingest_jobs
+                "finished_no": None,
                 "options": options or {},
                 "delete_after": delete_after,
                 "spool_dir": spool_dir,
                 "recorded_path": recorded_path,
-                "thread": None,
+                "thread": None,          # once its turn comes (_start_waiting_jobs)
+                "ended": threading.Event(),   # set when that thread is through
             }
             self._ingest_jobs[job["job_id"]] = job
+            self._ingest_waiting.append(job)
             self._prune_ingest_jobs_locked()
-        t = threading.Thread(target=self._ingest_job_worker, args=(job,), daemon=True)
-        with self._ingest_jobs_lock:
-            job["thread"] = t
         wlog.record("info", f"{self._job_noun(job)} queued: {job['name']} ({job['kind']}) — job #{job['job_id']}")
-        t.start()
+        self._start_waiting_jobs()
         return self._ingest_job_snapshot(job)
+
+    def _start_waiting_jobs(self, ended: int = 0) -> None:
+        """Start as many of the waiting jobs as there is room for
+        (MAX_CONCURRENT_INGESTS), oldest first, after `ended` of those
+        running have ended.
+
+        A job gets its thread here, when its turn comes. Every one used to
+        get it when it was queued and wait on a semaphore, which is 3,000
+        threads for a folder of 3,000 logs, and a semaphore lets a
+        newcomer past those waiting: files listed by date came into the
+        case out of order."""
+        while True:
+            with self._ingest_jobs_lock:
+                self._ingest_running -= ended
+                ended = 0
+                if not self._ingest_waiting or self._ingest_running >= self.MAX_CONCURRENT_INGESTS:
+                    return
+                self._ingest_running += 1
+                job = self._ingest_waiting.popleft()
+                if job["kind"] != "derive":
+                    self._placeless.append(job["job_id"])
+                job["thread"] = threading.Thread(target=self._ingest_job_worker, args=(job,), daemon=True)
+            job["thread"].start()
 
     @staticmethod
     def _job_elapsed(job: dict) -> float:
@@ -7738,17 +7948,100 @@ class Store:
         # still knows which ones finished — they stay (see below), and they
         # are filed where the import was asked to put them.
         results: list[dict] = []
+        self._importing.job_id = job["job_id"]   # for _take_place
         # Holds a gzipped file's decompressed copy for the whole job (one
         # copy, however many tables come out of it) and removes it on every
         # way out, cancel and crash included.
-        with contextlib.ExitStack() as stack:
-            self._run_ingest_job(job, results, stack)
+        try:
+            with contextlib.ExitStack() as stack:
+                self._run_ingest_job(job, results, stack)
+        finally:
+            self._take_place()
+            self._start_waiting_jobs(ended=1)
+            job["ended"].set()
+
+    PLACE_WAIT_S = 0.5
+
+    def _wait_for_place(self, job: dict) -> None:
+        """Hold an import back until the ones started before it have their
+        table. Tables are listed in the order they were made, and two
+        imports at a time meant one log in six came in ahead of the one
+        before it, in a folder that lists them by date.
+
+        Only so long: a big file can be read for minutes before it has a
+        table (JSON's first pass), and order isn't worth that."""
+        me = job["job_id"]
+        with self._place_taken:
+            self._place_taken.wait_for(lambda: self._placeless[:1] in ([me], []), self.PLACE_WAIT_S)
+
+    def _take_place(self) -> None:
+        """This thread's import has its table, or is certain to be the next
+        to make one."""
+        me = getattr(self._importing, "job_id", None)
+        if me is None:
+            return
+        self._importing.job_id = None
+        with self._place_taken:
+            if me in self._placeless:
+                self._placeless.remove(me)
+                self._place_taken.notify_all()
+
+    def _read_job_table(self, job: dict, read_path: str, progress, cancel) -> dict:
+        """The table an import job makes out of a file that holds one: the
+        reader its kind names, on `read_path` (the file, or a gzipped one's
+        decompressed copy), with the job's options. Returns the record."""
+        opts = job["options"]
+        common = {"name": job["name"], "build_fts": opts.get("build_fts", True),
+                  "progress": progress, "cancel": cancel}
+        kind = job["kind"]
+        if kind == "csv":
+            return self.ingest_csv(read_path, delimiter=opts.get("delimiter"),
+                                   has_header=opts.get("has_header", True),
+                                   column_types=opts.get("column_types"), **common)
+        if kind == "text":
+            return self.ingest_text(read_path, **common)
+        if kind == "plaso":
+            return self.ingest_plaso(read_path, **common)
+        if kind == "iis":
+            return self.ingest_iis(read_path, log_format=opts.get("log_format"),
+                                   column_types=opts.get("column_types"), **common)
+        if kind == "utmp":
+            return self.ingest_utmp(read_path, **common)
+        if kind == "kv":
+            return self.ingest_kv(read_path, column_types=opts.get("column_types"), **common)
+        if kind == "bodyfile":
+            return self.ingest_bodyfile(read_path, **common)
+        if kind == "secure":
+            return self.ingest_secure(read_path, year=opts.get("year"), **common)
+        return self.ingest_json(read_path, flatten_mode=opts.get("flatten_mode", "none"),
+                                flatten_depth=opts.get("flatten_depth", 0), **common)
+
+    def _place_job_tables(self, job: dict, results: list[dict]) -> None:
+        """Where an import job's tables came from and where they go: the
+        path they record, the folder they are filed in, their tab."""
+        # Before the job reads as done, so the source list the client
+        # fetches on that never shows the spool's path — or a gzipped
+        # file's decompressed copy, which is as temporary.
+        if job["recorded_path"] is not None:
+            self.record_upload_path(job["read_path"], job["recorded_path"])
+        # The table folder the analyst chose in the import dialog
+        # (folder_id), and under it, for a directory import, the folder
+        # that mirrors the file's on-disk path (folder_path, created
+        # once and shared across the tree). See file_imported_sources.
+        self._file_job_results_quietly(job, results)
+        # A directory import brings a file from a subfolder in CLOSED —
+        # a folder import can be dozens of files, and opening a tab per
+        # file buries the working set. They're one click away in the
+        # folder tree. folder_path is "" for a file at the scan root,
+        # which stays open like a single import, and so does a table
+        # filed under a chosen folder: the analyst imported it to look
+        # at it.
+        if job["options"].get("folder_path"):
+            for r in results:
+                self.set_tab_open(r["id"], False)
 
     def _run_ingest_job(self, job: dict, results: list[dict], stack: contextlib.ExitStack) -> None:
-        acquired = False
         try:
-            self._ingest_sem.acquire()
-            acquired = True
             with self._ingest_jobs_lock:
                 if job["cancelled"]:
                     job["status"] = "cancelled"
@@ -7797,14 +8090,7 @@ class Store:
                     # in place records itself rather than the copy.
                     job["recorded_path"] = job["recorded_path"] or job["path"]
             read_path = job["read_path"]
-            if job["kind"] == "csv":
-                results = [self.ingest_csv(
-                    read_path, name=job["name"],
-                    delimiter=opts.get("delimiter"), build_fts=opts.get("build_fts", True),
-                    has_header=opts.get("has_header", True), column_types=opts.get("column_types"),
-                    progress=progress, cancel=cancel,
-                )]
-            elif job["kind"] == "derive":
+            if job["kind"] == "derive":
                 # options carries def_ids (a flatten adding several columns
                 # in one pass) or def_id (the single-column create and
                 # re-derive paths) — one job either way. A merge's carries
@@ -7839,52 +8125,7 @@ class Store:
                                     f"{self._job_elapsed(job):.1f}s "
                                     f"(table{'s' if len(out) != 1 else ''} {tables})")
                 return
-            elif job["kind"] == "text":
-                results = [self.ingest_text(
-                    read_path, name=job["name"], build_fts=opts.get("build_fts", True),
-                    progress=progress, cancel=cancel,
-                )]
-            elif job["kind"] == "plaso":
-                results = [self.ingest_plaso(
-                    read_path, name=job["name"],
-                    build_fts=opts.get("build_fts", True),
-                    progress=progress, cancel=cancel,
-                )]
-            elif job["kind"] == "iis":
-                results = [self.ingest_iis(
-                    read_path, name=job["name"], build_fts=opts.get("build_fts", True),
-                    progress=progress, cancel=cancel, log_format=opts.get("log_format"),
-                    column_types=opts.get("column_types"),
-                )]
-            elif job["kind"] == "utmp":
-                results = [self.ingest_utmp(
-                    read_path, name=job["name"], build_fts=opts.get("build_fts", True),
-                    progress=progress, cancel=cancel,
-                )]
-            elif job["kind"] == "kv":
-                results = [self.ingest_kv(
-                    read_path, name=job["name"], build_fts=opts.get("build_fts", True),
-                    progress=progress, cancel=cancel, column_types=opts.get("column_types"),
-                )]
-            elif job["kind"] == "bodyfile":
-                results = [self.ingest_bodyfile(
-                    read_path, name=job["name"], build_fts=opts.get("build_fts", True),
-                    progress=progress, cancel=cancel,
-                )]
-            elif job["kind"] == "secure":
-                results = [self.ingest_secure(
-                    read_path, name=job["name"], build_fts=opts.get("build_fts", True),
-                    progress=progress, cancel=cancel, year=opts.get("year"),
-                )]
-            elif job["kind"] == "json":
-                results = [self.ingest_json(
-                    read_path, name=job["name"],
-                    flatten_mode=opts.get("flatten_mode", "none"),
-                    flatten_depth=opts.get("flatten_depth", 0),
-                    build_fts=opts.get("build_fts", True),
-                    progress=progress, cancel=cancel,
-                )]
-            else:  # sqlite/xlsx: one job, N tables (sheets) out of the one spooled file
+            if job["kind"] in ("sqlite", "xlsx"):   # one job, N tables (sheets) out of the one spooled file
                 for i, t in enumerate(opts.get("tables") or []):
                     if job["cancelled"]:
                         raise IngestCancelled("cancelled between tables")
@@ -7906,26 +8147,19 @@ class Store:
                         ))
                     with self._ingest_jobs_lock:
                         job["tables_done"] = i + 1
-            # Before the job reads as done, so the source list the client
-            # fetches on that never shows the spool's path — or a gzipped
-            # file's decompressed copy, which is as temporary.
-            if job["recorded_path"] is not None:
-                self.record_upload_path(job["read_path"], job["recorded_path"])
-            # The table folder the analyst chose in the import dialog
-            # (folder_id), and under it, for a directory import, the folder
-            # that mirrors the file's on-disk path (folder_path, created
-            # once and shared across the tree). See file_imported_sources.
-            self._file_job_results_quietly(job, results)
-            # A directory import brings a file from a subfolder in CLOSED —
-            # a folder import can be dozens of files, and opening a tab per
-            # file buries the working set. They're one click away in the
-            # folder tree. folder_path is "" for a file at the scan root,
-            # which stays open like a single import, and so does a table
-            # filed under a chosen folder: the analyst imported it to look
-            # at it.
-            if opts.get("folder_path"):
-                for r in results:
-                    self.set_tab_open(r["id"], False)
+                self._place_job_tables(job, results)
+            else:
+                def read_and_place() -> None:
+                    results.clear()   # a second call starts over (_in_one_commit)
+                    results.append(self._read_job_table(job, read_path, progress, cancel))
+                    self._place_job_tables(job, results)
+
+                small = job["kind"] in self.ONE_COMMIT_KINDS and self._fits_one_commit(read_path)
+                self._wait_for_place(job)
+                if small:
+                    self._in_one_commit(read_and_place)
+                else:
+                    read_and_place()
             with self._ingest_jobs_lock:
                 job["status"] = "done"
                 job["rows_done"] = sum(r.get("row_count") or 0 for r in results)
@@ -7982,8 +8216,8 @@ class Store:
         finally:
             with self._ingest_jobs_lock:
                 job["finished_at"] = time.time()
-            if acquired:
-                self._ingest_sem.release()
+                self._ingest_jobs_finished += 1
+                job["finished_no"] = self._ingest_jobs_finished
             if job["delete_after"]:
                 with contextlib.suppress(OSError):
                     os.remove(job["path"])
@@ -8069,28 +8303,47 @@ class Store:
             outcome = f"Only {first} imported"
         return outcome, "delete the tables it kept and import the file again"
 
+    INGEST_JOB_FIELDS = ("job_id", "kind", "name", "status", "rows_done", "units_done",
+                         "units_total", "unit", "tables_done", "tables_total", "current_table",
+                         "source_ids", "result", "error", "error_kind", "cancelled", "started_at",
+                         "finished_at", "finished_no", "decompressing")
+
     def _ingest_job_snapshot(self, job: dict) -> dict:
-        keys = ("job_id", "kind", "name", "status", "rows_done", "units_done",
-                "units_total", "unit", "tables_done", "tables_total", "current_table",
-                "source_ids", "result", "error", "error_kind", "cancelled", "started_at",
-                "finished_at", "decompressing")
         with self._ingest_jobs_lock:
-            return {k: job[k] for k in keys}
+            return {k: job[k] for k in self.INGEST_JOB_FIELDS}
 
     def _prune_ingest_jobs_locked(self) -> None:
+        # Not on every call: a folder import calls this once per file, over
+        # a list of every file before it.
+        if time.monotonic() < self._ingest_jobs_prune_at:
+            return
+        self._ingest_jobs_prune_at = time.monotonic() + 2
         done = [j for j in self._ingest_jobs.values()
                 if j["status"] in ("done", "error", "cancelled")]
         excess = len(done) - self.INGEST_JOB_KEEP
         if excess > 0:
-            done.sort(key=lambda j: j["finished_at"] or 0)
+            old = time.time() - self.INGEST_JOB_KEEP_SEC
+            done.sort(key=lambda j: j["finished_at"] or time.time())
             for j in done[:excess]:
-                self._ingest_jobs.pop(j["job_id"], None)
+                if j["finished_at"] and j["finished_at"] < old:
+                    self._ingest_jobs.pop(j["job_id"], None)
 
-    def list_ingest_jobs(self) -> list[dict]:
+    def list_ingest_jobs(self, after: int = 0) -> list[dict]:
+        """Every job this case remembers, newest first. `after`, one job's
+        finished_no, leaves out that one and all that finished before it,
+        which is how the page asks for news: with 3,000 imports behind it, a
+        list of all of them every second is mostly what it already knows.
+        One that has ended but not been numbered yet (its last bookkeeping
+        is still running) is in both lists."""
         with self._ingest_jobs_lock:
-            ids = sorted(self._ingest_jobs, reverse=True)
-            jobs = [self._ingest_jobs[i] for i in ids]
-        return [self._ingest_job_snapshot(j) for j in jobs]
+            self._prune_ingest_jobs_locked()
+            return [{k: j[k] for k in self.INGEST_JOB_FIELDS}
+                    for j in sorted(self._ingest_jobs.values(), key=lambda j: j["job_id"], reverse=True)
+                    if j["finished_no"] is None or j["finished_no"] > after]
+
+    def cancel_ingest_jobs(self, job_ids: Iterable[int]) -> int:
+        """cancel_ingest_job for each of these; returns how many it reached."""
+        return sum(self.cancel_ingest_job(j) for j in job_ids)
 
     def cancel_ingest_job(self, job_id: int) -> bool:
         with self._ingest_jobs_lock:
@@ -8108,9 +8361,7 @@ class Store:
                     if job_id is None or j["job_id"] == job_id]
         snap = None
         for j in jobs:
-            t = j.get("thread")
-            if t and t.is_alive():
-                t.join(timeout)
+            j["ended"].wait(timeout)
             snap = self._ingest_job_snapshot(j)
         return snap
 
@@ -8203,7 +8454,8 @@ class Store:
         doesn't pay: FTS5's own automerge already consolidates as the chunks
         go in, and under detail=none query cost is dominated by verifying
         candidates against the content view, not by walking segments."""
-        src = self._source_lite(source_id)
+        with self._reads_on_writer():   # a build follows every import: see there
+            src = self._source_lite(source_id)
         # Base columns only. A derived column is computed from a column
         # that's already in the doc blob, so indexing it would only make
         # the same evidence match twice — and keeping the doc view over the
@@ -8628,6 +8880,7 @@ class Store:
         for r in derived:
             by_src.setdefault(r["source_id"], []).append(r)
         out = []
+        indexed = sum(1 for r in rows if r["has_fts"])
         for r in rows:
             d = self._src_dict(r)
             for dr in by_src.get(d["id"], []):
@@ -8638,6 +8891,9 @@ class Store:
             d["tagged_row_count"] = tagged.get(d["id"], 0)
             d["note_count"] = notes.get(d["id"], 0)
             d["fts_building"] = self._is_fts_building(d["id"])
+            # No search index, and none on its way: searches scan it.
+            d["fts_skipped"] = (not d["has_fts"] and not d["fts_building"]
+                                and self._index_not_worth_it(d["row_count"], indexed))
             out.append(d)
         return out
 

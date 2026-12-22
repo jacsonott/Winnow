@@ -31,8 +31,13 @@ export async function refreshSourcesQuietly() {
 export function indexStatusFor(s) {
   if (s.has_fts) return { text: 'index ready', cls: 'ready' };
   if (s.fts_building) return { text: 'indexing…', cls: 'building' };
+  // Too small to be worth one in a case with this many (Store._index_not_worth_it).
+  if (s.fts_skipped) return { text: 'not needed', cls: 'idle' };
   return { text: 'not indexed yet', cls: 'idle' };
 }
+
+/* A table whose search index is still to be built. */
+function lacksIndex(s) { return !s.has_fts && !s.fts_building && !s.fts_skipped; }
 
 /* A stored timestamp ("2026-11-10T14:32:07", the server's local time) as
    a list column shows it: date and minute, no T. Shared with the Sessions
@@ -594,7 +599,7 @@ export function buildIndexesPane(pane) {
     paint();
     changed();
   }
-  buildAll.onclick = () => build(realTables().filter((s) => !s.has_fts && !s.fts_building));
+  buildAll.onclick = () => build(realTables().filter(lacksIndex));
   dropAll.onclick = async () => {
     const withIdx = realTables().filter((s) => (indexesBySource.get(s.id) || []).some((ix) => !ix.building));
     const n = withIdx.reduce((k, s) => k + (indexesBySource.get(s.id) || []).filter((ix) => !ix.building).length, 0);
@@ -642,7 +647,7 @@ export function buildIndexesPane(pane) {
 
   function paint() {
     const real = realTables();
-    const ready = real.filter((s) => s.has_fts).length;
+    const ready = real.filter((s) => s.has_fts || s.fts_skipped).length;
     const building = real.filter((s) => !s.has_fts && s.fts_building).length;
     const idxCount = real.reduce((n, s) => n + (indexesBySource.get(s.id) || []).length, 0);
     const idxTables = real.filter((s) => (indexesBySource.get(s.id) || []).length).length;
@@ -653,7 +658,8 @@ export function buildIndexesPane(pane) {
     notes.replaceChildren(
       el('li', 'mb-note', unsupported
         ? `This Winnow runs on SQLite ${searchIndexSupport.sqlite}, which can't use a search index (it needs 3.45 or later, which Python 3.12 and later ship). Contains and Advanced searches scan every row instead: the same results, more slowly.`
-        : 'Contains and Advanced searches use a table’s search index once it is ready. Until then they scan the table: the same results, more slowly. The first search that needs one starts it.'),
+        : 'Contains and Advanced searches use a table’s search index once it is ready. Until then they scan the table: the same results, more slowly. The first search that needs one starts it.'
+          + (real.some((s) => s.fts_skipped) ? ' A small table goes without one in a case with this many tables: scanning it takes milliseconds, and thousands of indexes would slow down the whole case.' : '')),
       el('li', 'mb-note', 'Filtering, grouping or opening the value picker on a column builds a small filter index for it. Drop them if they add up; the next filter on that column builds it again.'));
     keepingFocus(list, () => {
       list.replaceChildren(...(real.length ? real.slice().sort((a, b) => sourceLabel(a).localeCompare(sourceLabel(b))).map(row)
@@ -661,7 +667,7 @@ export function buildIndexesPane(pane) {
     });
     footText.textContent = idxCount ? `${plural(idxCount, 'filter index', 'filter indexes')} on ${plural(idxTables, 'table')}.` : 'No filter indexes.';
     dropAll.disabled = !real.some((s) => (indexesBySource.get(s.id) || []).some((ix) => !ix.building));
-    const missing = real.filter((s) => !s.has_fts && !s.fts_building).length;
+    const missing = real.filter(lacksIndex).length;
     buildAll.hidden = !missing || unsupported;
     buildAll.textContent = `Build ${missing === 1 ? 'the missing search index' : `${missing} missing search indexes`}`;
   }
@@ -686,7 +692,7 @@ export function mergesHint() {
 
 export function indexesHint() {
   const real = realTables();
-  const ready = real.filter((s) => s.has_fts).length;
+  const ready = real.filter((s) => s.has_fts || s.fts_skipped).length;
   const idx = real.reduce((n, s) => n + (indexesBySource.get(s.id) || []).length, 0);
   return `${ready} of ${real.length} searchable` + (idx ? ` · ${idx} filter` : '');
 }

@@ -2607,11 +2607,32 @@ see [docs/notes/README.md](README.md) for the whole set.
   spec for the same table, started at the top of the grid, with no
   cursor, pick or cell range for Enter to bring back. Otherwise Enter
   supersedes it as before, since it would land somewhere else.
+- **A batch is announced, scanned and refreshed once, not once a file**
+  (`pollJobs`, `settleImports`, `offerForLanded` in jobs.js). Each file
+  that landed used to cost the server a watchlist check, a scan, a
+  timestamp suggestion and a full refresh of the table list, while it was
+  still importing the rest: 300 IIS logs took over 100 s in a window and
+  1,000 were not done after 60 s, against 11 s with no page open. Four
+  rules now:
+  - While files wait in line and more than one has landed, the toast and
+    the watchlist scan wait (`landed`), for the last to start or 30 s
+    (`HOLD_MS`). A file that lands on its own is handled at once, by name.
+  - The table list is refreshed as often as leaves it a tenth of the time
+    (`REFRESH_SHARE`), and always when the batch ends.
+  - One table per column layout is asked for a timestamp suggestion.
+  - The import hook's watchlist scans run one after another
+    (`scanWatchlistForSources`): a scan that starts while another runs
+    takes over all of it and begins again, so a scan per landing never
+    got to the end.
+  The page keeps its own finished rows, as the server only sends what
+  finished since the last poll; `resetJobState` forgets both, and an
+  answer that belongs to the case before is dropped (`jobsEpoch`).
+  `tests/ui/test_many_files_ui.py` counts the requests.
 - **The jobs panel has a Clear all, and what it will not clear is the
   point of it.** A folder import queues one job per file and every one of
-  them leaves a finished row behind. The server keeps the last
-  `INGEST_JOB_KEEP` (20) finished jobs, so the pile tops out at twenty
-  rather than one per file — but twenty ✕ clicks per folder is still
+  them leaves a finished row behind. Past twenty (`MAX_FINISHED_ROWS`) the
+  ones that landed are counted in one row, so the pile tops out there
+  rather than at one per file — but twenty ✕ clicks per folder is still
   twenty, and the failures are what stay: a done row auto-dismisses after
   8 s and an errored one never has. The header button
   (`clearFinishedNotices`, jobs.js) dismisses every finished import —

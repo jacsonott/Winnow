@@ -53,7 +53,7 @@ def test_one_failed_poll_does_not_stop_the_import_being_followed(page, tmp_path)
         else:
             route.continue_()
 
-    page.route("**/api/ingest/jobs", one_failure)
+    page.route("**/api/ingest/jobs*", one_failure)
     try:
         page.evaluate(
             """(path) => __winnow.post('/api/ingest/jobs/path',
@@ -64,7 +64,7 @@ def test_one_failed_poll_does_not_stop_the_import_being_followed(page, tmp_path)
             "() => __winnow.S.sources.some((s) => s.name === 'after_a_blink.csv')", timeout=20_000)
         assert failed, "the injected failure never happened, so this proved nothing"
     finally:
-        page.unroute("**/api/ingest/jobs")
+        page.unroute("**/api/ingest/jobs*")
         # The session's case is shared — leave it as it was found.
         page.evaluate("""() => fetch('/api/sources').then((r) => r.json()).then((ss) => Promise.all(
             ss.filter((s) => s.name === 'after_a_blink.csv').map((s) => fetch('/api/source/' + s.id,

@@ -48,6 +48,19 @@ def test_the_ring_is_bounded_and_seq_keeps_counting():
     assert snap["entries"][0]["seq"] == 101 and snap["seq"] == wlog.RING + 100
 
 
+def test_a_flood_of_imports_does_not_push_out_what_failed():
+    """A folder of 3,000 logs writes 6,000 lines to say it went in."""
+    wlog.record("error", "Import failed: early.log")
+    wlog.record("warn", "early.log: 3 bytes")
+    for i in range(wlog.RING + 100):
+        wlog.record("info", str(i))
+    wlog.record("error", "Import failed: late.log")
+    said = [e["message"] for e in wlog.entries()]
+    assert said[:2] == ["Import failed: early.log", "early.log: 3 bytes"] and said[-1] == "Import failed: late.log"
+    seqs = [e["seq"] for e in wlog.entries()]
+    assert seqs == sorted(seqs) and len(seqs) == wlog.RING + 3
+
+
 def test_the_route_returns_the_snapshot_shape(client):
     wlog.record("error", "boom")
     data = client.get("/api/log").json()

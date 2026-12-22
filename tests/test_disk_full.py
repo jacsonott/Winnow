@@ -65,9 +65,12 @@ def _rows_csv(path, n):
 @pytest.fixture
 def small_batches(monkeypatch):
     """Batches of 10, so "the disk filled after the first commit" takes a
-    30-row file rather than a 40,000-row one."""
+    30-row file rather than a 40,000-row one. And committed one by one, as
+    a file that size is: a small one goes in as one transaction
+    (tests/test_many_files.py has a disk filling under those)."""
     from winnow import store as store_mod
     monkeypatch.setattr(store_mod, "BATCH", 10)
+    monkeypatch.setattr(store_mod.Store, "ONE_COMMIT_MAX_BYTES", -1)
     return 10
 
 

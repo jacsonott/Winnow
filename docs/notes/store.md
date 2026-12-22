@@ -339,6 +339,9 @@ see [docs/notes/README.md](README.md) for the whole set.
   trigrams a row holds but not where, so every candidate has to be
   checked against the real text and query time scales with *result
   count*.
+  Not every table has one: a small table in a case that already has
+  hundreds goes without (`_index_not_worth_it`; docs/notes/ingest.md,
+  "Many small files"), and is scanned like one whose index isn't built.
 - **Every substring match is `_contains_clause`** — the search box,
   Advanced (one atom per term, `_advanced_clause`), the Search-all counts
   and the watchlist scan — so they cannot disagree. Two parts:
