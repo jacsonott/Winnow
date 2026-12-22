@@ -105,6 +105,12 @@ stale id refused before anything is read (no job, no table), and the
 folder deleted mid-import leaving the import done and the mirrored
 subfolder at the top level rather than under a parent nothing lists;
 tests/ui/test_import_into_folder_ui.py drives both import windows.
+`test_path_list.py` covers a pasted list of paths (winnow/pathlist.py):
+each way another program writes a path, a reason and a line number for
+every line that can't be added, and a name taken literally before it is
+tidied; tests/ui/test_path_list_ui.py drives the dialog into the import
+queue, holds the lines it couldn't add to staying in the box, and holds
+a list past the recognise route's cap to being asked about in parts.
 `test_case_group_folders.py` covers a case group's folders: its
 load-bearing tests are that a later case, or the first case leaving,
 doesn't move the first case's folder, that removing every folder lets the

@@ -8,7 +8,7 @@ import { openFolderBrowser } from './home.js';
 import { DISK_FULL_STATUS, failureReason, startJobsPoll, uploadWithProgress } from './jobs.js';
 import { ARCHIVE_IMPORT_EXTENSIONS, BODYFILE_IMPORT_TYPE, IIS_FORMAT_LABELS, IIS_IMPORT_TYPE, KV_PROBE_BYTES, PLASO_IMPORT_EXTENSIONS, RECOGNIZED_IMPORT_EXTENSIONS, SECURE_IMPORT_TYPE, SQLITE_IMPORT_EXTENSIONS, UTMP_IMPORT_TYPE, XLSX_IMPORT_EXTENSIONS, bodyfileNamed, extOf, gzipInner, iisLogFormat, importKindFor, importRoutingName, kvCandidate, looksLikeBodyfile, looksLikeKvLog, looksLikeUtmp, secureLogNamed, utmpFileKind } from './merge.js';
 import { renderPluginTabs, renderPluginPanelButtons } from './plugins.js';
-import { fmtBytes } from './tables.js';
+import { fmtBytes, plural } from './tables.js';
 import { foldersFlattened, loadSources, renderSidebar, revealFolder } from './sources.js';
 import { S } from './state.js';
 import { tableMenuSeg } from './timeframe.js';
@@ -266,29 +266,35 @@ export async function queueFiles(files) {
   }
 }
 
-/* Queue files already on the server's disk, by absolute path — the "Add
-   from this machine…" picker's entry point, and the fast transport: a path
-   item imports in place (jobs/path) with no upload leg at all. Same routing
-   rules as queueFiles (plugin format by name first, then extension), same
-   queue, same configure/preview steps — the transport is the only
-   difference, carried as {path} instead of {file}. */
+/* How many files one /api/ingest/recognise request names. It refuses more than
+   BROWSE_LIST_CAP (2,000) at once, all a folder listing can pick, and a
+   pasted list of paths can name more than that. */
+const RECOGNIZE_BATCH = 1000;
+
+/* Queue files already on the server's disk, by absolute path — where "Add
+   from this machine…" and a pasted list of paths both end up, and the fast
+   transport: a path item imports in place (jobs/path) with no upload leg at
+   all. Same routing rules as queueFiles (plugin format by name first, then
+   extension), same queue, same configure/preview steps — the transport is
+   the only difference, carried as {path} instead of {file}. */
 export async function queuePaths(entries) {
   // No extension gate any more: a name nothing else claims queues as raw
   // text (importKindFor). A binary file is refused by the importer itself,
   // as a job error — the server has the bytes, the browser doesn't. Which
   // is also why the server is asked which of those are key=value logs or
   // body files (only the first line says) or login records under another
-  // name (only the records do). Asked once for the lot, and only when one could be;
+  // name (only the records do). Asked for the lot, and only when one could be;
   // a failed ask leaves them as their names say.
   const ask = entries.filter((e) => kvCandidate(e.name));
   const byContent = new Map();
-  if (ask.length) {
+  for (let at = 0; at < ask.length; at += RECOGNIZE_BATCH) {
+    const some = ask.slice(at, at + RECOGNIZE_BATCH);
     try {
-      const r = await post('/api/ingest/recognise', { paths: ask.map((e) => e.path) });
+      const r = await post('/api/ingest/recognise', { paths: some.map((e) => e.path) });
       // 'archive' is in the list for one case only: a .gz that holds a
       // tar under a name that doesn't say so (bundle.gz). Many files, so
       // it queues as an archive and expands, like any tarball.
-      ask.forEach((e, i) => { if (['kv', 'bodyfile', 'utmp', 'archive'].includes(r.kinds[i])) byContent.set(e, r.kinds[i]); });
+      some.forEach((e, i) => { if (['kv', 'bodyfile', 'utmp', 'archive'].includes(r.kinds[i])) byContent.set(e, r.kinds[i]); });
     } catch { /* read as their names say */ }
   }
   for (const e of entries) {
@@ -574,6 +580,9 @@ export function openImportModal() {
         openImportModal();
       }, () => openImportModal(), { mode: 'files', title: 'Add files from this machine' });
     };
+    const listBtn = el('button', 'btn ghost', 'Paste a list of paths…');
+    listBtn.title = 'Add many files at once by their full paths, one per line — read in place, no upload copy';
+    listBtn.onclick = () => openPathListModal();
     const addLabel = el('label', 'btn ghost', 'Upload from browser…');
     addLabel.title = 'A regular browser file picker — the file is copied up to the server before importing';
     const addInput = el('input');
@@ -634,7 +643,7 @@ export function openImportModal() {
       if (folderId != null) revealFolder(folderId);
       importQueued(items, folderId);
     });
-    foot.append(pathBtn, addLabel, folderBtn, importAll);
+    foot.append(pathBtn, listBtn, addLabel, folderBtn, importAll);
     b.append(foot);
 
     side.paint();
@@ -643,13 +652,135 @@ export function openImportModal() {
   }, { wide: 'x', tall: true, focus: (b) => b.querySelector('.side-rail-item[aria-selected="true"]') || b.querySelector('.side-search') });
 }
 
+/* Files by their paths, one per line: between picking them one at a time
+   and taking a whole folder, for a list that already exists somewhere (a
+   report, a spreadsheet, File Explorer's Copy as path) and names files
+   spread over many folders. It ends in the Import window's queue, the way
+   "Add from this machine…" does, so each file is still routed, previewed
+   and set up there.
+
+   The server says what each line names as the list is edited
+   (/api/ingest/paths/check, winnow/pathlist.py), and a line it can't add
+   is listed first, with why: a file missing from a triage has to be seen
+   before the import, not worked out after it. Those lines are what is
+   left in the box once the rest are added, ready to be fixed. */
+export function openPathListModal() {
+  modal('Paste a list of paths', (b) => {
+    let found = null;     // the last answer: {files, problems, repeated}
+    let failed = null;    // why there isn't one
+    let pending = false;  // the list has changed since that answer
+    let seq = 0;          // guards a slow answer from overwriting a newer one
+
+    const area = el('textarea', 'path-list-text');
+    area.setAttribute('aria-label', 'Paths, one per line');
+    area.spellcheck = false;
+    area.wrap = 'off';    // a path per line; one broken across two reads as two
+    area.placeholder = 'One full path per line, e.g.\nC:\\Triage\\WS01\\Security.csv\n"D:\\IIS logs\\u_ex260314.log"\n/mnt/evidence/auth.log';
+    area.value = S.pathListText;
+    area.oninput = () => { S.pathListText = area.value; scheduleCheck(); };
+
+    const title = el('div', 'side-preview-title', 'What the list names');
+    const box = el('div', 'side-preview import-preview');
+    const rows = el('div', 'side-preview-rows');
+    const verdict = el('div', 'side-preview-foot');
+    box.append(rows, verdict);
+    const frame = el('div', 'path-list');
+    frame.append(area, title, box);
+    b.append(frame);
+
+    const foot = el('div', 'table-menu-foot table-menu-strip');
+    const cancel = el('button', 'btn ghost table-menu-close', 'Cancel');
+    cancel.onclick = () => openImportModal();
+    const add = el('button', 'btn primary', 'Add files');
+    foot.append(cancel, add);
+    b.append(foot);
+
+    // A file already waiting in the queue isn't added a second time.
+    const queued = new Set(S.importQueue.map((i) => i.path));
+    const toAdd = () => (found ? found.files.filter((f) => !queued.has(f.path)) : []);
+
+    async function check() {
+      const mine = ++seq;
+      let res = null;
+      let why = null;
+      if (area.value.trim()) {
+        try { res = await post('/api/ingest/paths/check', { text: area.value }); } catch (e) { why = e.message; }
+        if (mine !== seq) return;   // the list has changed since
+      }
+      found = res;
+      failed = why;
+      pending = false;
+      paint();
+    }
+    const debouncedCheck = debounce(check, 250);
+    // Dimmed at once rather than after the debounce, as the folder scan's
+    // preview is: the answer on screen is for the list as it was.
+    function scheduleCheck() {
+      seq++;
+      pending = true;
+      paintState();
+      debouncedCheck();
+    }
+
+    function paintState() {
+      box.classList.toggle('stale', pending);
+      box.setAttribute('aria-busy', String(pending));
+      const n = toAdd().length;
+      add.disabled = pending || !n;
+      add.textContent = n ? `Add ${plural(n, 'file')}` : 'Add files';
+    }
+
+    function paint() {
+      const list = el('div', 'import-files');
+      const line = (path, note, cls) => {
+        const row = el('div', 'import-file excluded' + (cls ? ' ' + cls : ''));
+        const name = el('span', 'import-file-path', path);
+        name.title = path;
+        row.append(name, el('span', 'import-file-note', note));
+        list.append(row);
+      };
+      const { files = [], problems = [], repeated = 0 } = found || {};
+      for (const p of problems) line(p.text, `line ${p.line.toLocaleString()} · ${p.reason}`, 'bad');
+      for (const f of files) line(f.path, queued.has(f.path) ? 'already in the queue' : fmtBytes(f.size));
+      rows.replaceChildren(list);
+      rows.scrollTop = 0;
+      const said = [];
+      if (found) {
+        said.push(`${plural(files.length, 'file')} found`);
+        if (problems.length) said.push(`${plural(problems.length, 'line')} can’t be added`);
+        if (repeated) said.push(`${plural(repeated, 'repeat')} left out`);
+      }
+      const text = failed || said.join(' · ') || 'Quotes around a path are fine, so File Explorer’s Copy as path pastes as it is.';
+      const say = el('div', 'fb-help' + (failed || problems.length ? ' bad' : ''), text);
+      say.title = text;
+      verdict.replaceChildren(say);
+      paintState();
+    }
+
+    add.onclick = oneAtATime(add, async () => {
+      const files = toAdd();
+      if (!files.length) return;
+      const { problems } = found;
+      const before = S.importQueue.length;
+      await queuePaths(files);
+      if (S.importQueue[before]) importSel = String(S.importQueue[before].qid);
+      S.pathListText = problems.map((p) => p.text).join('\n');
+      if (problems.length) toast(`${plural(problems.length, 'path')} could not be added. Paste a list of paths… still has ${problems.length === 1 ? 'it' : 'them'}.`, 6000);
+      openImportModal();
+    });
+
+    paint();
+    if (S.pathListText.trim()) { pending = true; paintState(); check(); }
+  }, { wide: 'x', tall: true, focus: (b) => b.querySelector('.path-list-text') });
+}
+
 /* Nothing queued: the pane says what the dialog takes and how to give it
    some, where a file's settings would be. */
 export function buildEmptyQueuePane(pane) {
   const box = el('div', 'import-empty');
   box.append(
     el('div', 'import-empty-title', 'Drop files here'),
-    el('p', 'fb-help', 'or anywhere on the window — or add them with the buttons below. “Add from this machine…” reads a file where it is, which is the fast way for anything large.'),
+    el('p', 'fb-help', 'or anywhere on the window — or add them with the buttons below. “Add from this machine…” reads a file where it is, which is the fast way for anything large, and “Paste a list of paths…” does the same for as many as you can list.'),
     el('p', 'fb-help', 'CSV and other delimited text, JSON and JSON Lines, SQLite, Excel, Plaso, IIS logs, key=value logs such as FortiGate’s, Linux wtmp and btmp login records, Linux secure logs and auth.log, TSK body files, and zip or tar archives each import their own way; any other text file imports one line per row.'),
     el('p', 'fb-help', 'A single file compressed with gzip — events.json.gz, auth.log.1.gz — is read as the file inside it, by the same reader it would have had uncompressed.'));
   pane.append(box);

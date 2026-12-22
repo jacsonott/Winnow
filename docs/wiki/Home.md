@@ -15,7 +15,8 @@ With an EvtxECmd export as the example:
    watchlist.
    ([Cases and importing](Cases-and-importing.md))
 3. **Import.** **Import files…**, **Add from this machine…**, then
-   **Import 1 file**. For a whole KAPE output, **Import a whole folder…**.
+   **Import 1 file**. For files in many places, **Paste a list of paths…**;
+   for a whole KAPE output, **Import a whole folder…**.
 4. **Filter.** **Filters ▾** → **EVTX — Logons**, then narrow it by typing
    under any column: `!svchost`, `=4624`, `^C:\Users`.
    ([Filtering and searching](Filtering-and-searching.md))

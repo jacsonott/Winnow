@@ -47,6 +47,7 @@ from winnow import console
 from winnow import elevation
 from winnow import instances
 from winnow import multicase
+from winnow import pathlist
 from winnow import paths
 from winnow import plugin_api
 from winnow import updater
@@ -3543,6 +3544,34 @@ def api_ingest_recognise(body: RecognisePaths):
             return "bodyfile"
         return "utmp" if looks_like_utmp(p) else None
     return {"kinds": [kind_of(p) for p in body.paths]}
+
+
+# Lines in one pasted list of paths: every one is a stat, asked again each
+# time the list is edited, and a row in the Import window's queue. The
+# folder scan stops at the same number (store.MAX_SCAN_RESULTS).
+PATH_LIST_CAP = 5000
+
+
+class PathList(BaseModel):
+    text: str   # one path per line, as pasted
+
+
+@app.post("/api/ingest/paths/check")
+def api_ingest_paths_check(request: Request, body: PathList):
+    """What a pasted list of paths names — the Import window's "Paste a
+    list of paths…". {files: [{path, name, size}], problems: [{line, text,
+    reason}], repeated}; see winnow/pathlist.py for how a line is read.
+    Nothing is imported or opened: the files go in the import queue, which
+    asks /api/ingest/recognise about them as it does for any path.
+
+    Loopback-only, as browse_dir's files mode is and for its reason: it
+    says which files exist, and how big they are, anywhere on the disk."""
+    if not _is_loopback(request):
+        raise HTTPException(403, "Adding files by path is available from this machine only")
+    named = sum(1 for line in body.text.split("\n") if line.strip())
+    if named > PATH_LIST_CAP:
+        raise HTTPException(400, f"At most {PATH_LIST_CAP:,} paths at once; this list has {named:,}")
+    return pathlist.read(body.text)
 
 
 class IngestJobPath(BaseModel):

@@ -3717,6 +3717,19 @@ select.select-search-open { border-color: var(--accent); }
 .import-unit-chips .btn[aria-pressed="true"] {
   background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: var(--accent-dim); color: var(--text);
 }
+/* Paste a list of paths (openPathListModal): the list above what it names,
+   in the frame height the Import window has, so going there and back moves
+   nothing. The box isn't resizable for the reason .import-pattern's isn't. */
+.path-list { display: flex; flex-direction: column; height: max(400px, min(600px, calc(82vh - 130px))); }
+.path-list > * { flex: 0 0 auto; }
+.path-list > .path-list-text {
+  flex: 0 1 42%; min-height: 0; width: 100%; box-sizing: border-box; resize: none;
+  font-family: var(--mono); font-size: 12px; line-height: 1.5; white-space: pre;
+}
+.path-list > .side-preview-title { margin-top: 10px; }
+.path-list > .import-preview { flex: 1 1 0; }
+.path-list .side-preview-foot { height: 30px; }
+.path-list .import-file.bad .import-file-note { color: var(--danger, #c0392b); }
 /* Nothing queued: where a file's pane would be, what to give it. */
 .import-empty {
   flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
