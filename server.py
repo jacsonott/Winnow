@@ -58,13 +58,14 @@ from winnow import diskspace
 from winnow import gzipped
 from winnow import iisread
 from winnow import secureread
+from winnow import multiline
 from winnow import timeparse
 from winnow import utmpread
 from winnow import workspace as WS
 from winnow.sqlresults import ResultExpired, TooBig
 from winnow.store import (CASE_SUFFIX, DEFAULT_IMPORT_EXTENSIONS, PLASO_IMPORT_EXTENSIONS, SQLITE_IMPORT_EXTENSIONS, XLSX_IMPORT_EXTENSIONS, MissingTable, OpCancelled, RecordGone, Store, ViewExpired,
                    case_lock_path, check_delimiter, decode_text_sample, describe_case_lock, fold_leftover_wal, is_winnow_case_file,
-                   looks_like_bodyfile, looks_like_kv_log, looks_like_utmp, probe_case_lock, q, sniff_text_encoding,
+                   looks_like_bodyfile, looks_like_kv_log, looks_like_multiline, looks_like_utmp, probe_case_lock, q, sniff_text_encoding,
                    sweep_orphan_views)
 from winnow.store import VIEW_EXPORT_FORMATS, case_session_document_problem, pane_cell_json, session_document_problem
 
@@ -2127,7 +2128,8 @@ def _assoc_ingest(path: str) -> dict:
     # a wtmp/btmp/utmp file, by its name or its records, and a body file,
     # by its name or its first line. A secure log or auth.log is NOT one of
     # them: its name ranks below a plugin's claim (secureread.py), so with
-    # esxi_logs on it is the plugin's here as it is in the queue.
+    # esxi_logs on it is the plugin's here as it is in the queue. Nor is a
+    # multi-line log, for the same reason (looks_like_multiline).
     kind = _ingest_kind_for_path(path)
     if kind == "archive":
         # An archive holds many files and the analyst picks from them;
@@ -2161,6 +2163,8 @@ def _assoc_ingest(path: str) -> dict:
         if not keep:
             raise ValueError("no data sheets in this workbook")
         opts["tables"] = [{"table": t["name"]} for t in keep]
+    elif kind == "multiline":
+        opts["patterns"] = _start_patterns()
     job = store().start_ingest_job(kind, path, options=opts)
     return {"file": os.path.basename(path), "job_id": job["job_id"], "kind": kind}
 
@@ -3008,7 +3012,7 @@ def api_ingest_dir_scan(body: DirectoryScan):
     return store().scan_import_directory(
         body.root, recursive=body.recursive, extensions=body.extensions,
         include_patterns=body.include_patterns, exclude_patterns=body.exclude_patterns,
-        filename_patterns=body.filename_patterns,
+        filename_patterns=body.filename_patterns, start_patterns=_start_patterns(),
     )
 
 
@@ -3107,6 +3111,13 @@ def _decode_preview_bytes(raw: bytes, path: str | None = None,
                               complete=len(raw) < PREVIEW_SAMPLE_BYTES if complete is None else complete)
 
 
+def _start_patterns() -> list[str]:
+    """The analyst's saved timestamp patterns, which start an entry of a
+    multi-line log as the layouts Winnow knows do (multiline.Starts). Read
+    here because the store does not read workspace/."""
+    return [r["pattern"] for r in WS.timestamp_formats.list()]
+
+
 def _iis_preview_format(log_format: str | None, name: str) -> str:
     """The IIS format a preview reads with: the one the analyst picked in
     the preview, else the one the file's name says."""
@@ -3123,11 +3134,14 @@ async def api_ingest_preview(
     file: UploadFile = File(...),
     delimiter: str | None = Form(None),
     has_header: bool = Form(True),
-    kind: str = Form("csv"),   # "text": the raw-text importer's line-per-row preview; "iis", "kv", "utmp", "bodyfile", "secure"
+    kind: str = Form("csv"),   # "text": the raw-text importer's line-per-row preview; "iis", "kv", "utmp", "bodyfile", "secure", "multiline"
     log_format: str | None = Form(None),   # iis: w3c, ncsa or native; None reads the file's name
     size: int | None = Form(None),   # utmp: the whole file's size, since only its head is sent
-    year: int | None = Form(None),   # secure: the year of the first line, when the analyst set one
-    modified: float | None = Form(None),   # secure: the file's modified time (epoch seconds), which a head can't carry
+    year: int | None = Form(None),   # secure, multiline: the year of the first line, when the analyst set one
+    modified: float | None = Form(None),   # secure, multiline: the file's modified time (epoch seconds), which a head can't carry
+    start_format: str | None = Form(None),   # multiline: see IngestJobPath
+    start_pattern: str | None = Form(None),
+    date_order: str | None = Form(None),
 ):
     raw = await file.read(PREVIEW_SAMPLE_BYTES)  # bounded sample — full parse happens at real ingest time
     # A gzipped upload arrives compressed (the browser sends the head of
@@ -3170,6 +3184,13 @@ async def api_ingest_preview(
             return {**await run_in_threadpool(
                 functools.partial(store().preview_secure_text, text, complete=complete,
                                   year=year, modified=modified)),
+                "encoding": encoding}
+        if kind == "multiline":
+            return {**await run_in_threadpool(
+                functools.partial(store().preview_multiline_text, text, complete=complete,
+                                  start_format=start_format or None, start_pattern=start_pattern or None,
+                                  patterns=_start_patterns(), year=year, modified=modified,
+                                  date_order=date_order or None)),
                 "encoding": encoding}
         # The uploaded file's own name goes through: the delimiter is read
         # from the extension first (Store._sniff), and a preview that
@@ -3316,7 +3337,9 @@ def _ingest_kind_for_path(path: str) -> str:
     (looks_like_bodyfile). A Linux authentication log by name only
     (secure, auth.log and their rotations — secureread.name_says); the
     callers that honour plugins ask them first, since that name ranks
-    below a plugin's claim.
+    below a plugin's claim. Last, and below it too, a file that would
+    still be raw text, or a .txt, is asked whether its entries run over
+    several lines (looks_like_multiline).
 
     A **gzipped single file** is the reader its inner name asks for —
     events.json.gz is json, u_ex240501.log.gz an IIS log — because that
@@ -3357,6 +3380,8 @@ def _ingest_kind_for_path(path: str) -> str:
             return "bodyfile"
         if looks_like_utmp(path):
             return "utmp"
+        if looks_like_multiline(path, _start_patterns()):
+            return "multiline"
     return kind
 
 
@@ -3453,8 +3478,12 @@ class PreviewPath(BaseModel):
     has_header: bool = True
     # iis: w3c, ncsa or native; None reads the file's name
     log_format: str | None = None
-    # secure: the year of the first line, when the analyst set one
+    # secure, multiline: the year of the first line, when the analyst set one
     year: int | None = None
+    # multiline: see IngestJobPath
+    start_format: str | None = None
+    start_pattern: str | None = None
+    date_order: str | None = None
     # json
     flatten_mode: str = "none"
     flatten_depth: int = 0
@@ -3475,7 +3504,7 @@ def api_ingest_preview_path(body: PreviewPath):
     try:
         if kind == "utmp":
             return store().preview_utmp_file(body.path)
-        if kind in ("csv", "text", "iis", "kv", "bodyfile", "secure"):
+        if kind in ("csv", "text", "iis", "kv", "bodyfile", "secure", "multiline"):
             # Same bounded sample the upload preview reads — never the file.
             raw, complete = gzipped.head_and_end(body.path, PREVIEW_SAMPLE_BYTES)
             # The encoding is decided from the sample for a gzipped file:
@@ -3498,6 +3527,11 @@ def api_ingest_preview_path(body: PreviewPath):
                 return {**store().preview_secure_text(text, complete=complete, year=body.year,
                                                       modified=gzipped.mtime(body.path)),
                         "encoding": encoding}
+            if kind == "multiline":
+                return {**store().preview_multiline_text(
+                    text, complete=complete, start_format=body.start_format, start_pattern=body.start_pattern,
+                    patterns=_start_patterns(), year=body.year, modified=gzipped.mtime(body.path),
+                    date_order=body.date_order), "encoding": encoding}
             return {**store().preview_csv_text(text, delimiter=body.delimiter or None,
                                                has_header=body.has_header, name=named),
                     "encoding": encoding}
@@ -3522,15 +3556,22 @@ def api_ingest_recognise(body: RecognisePaths):
     (looks_like_kv_log), "bodyfile" for a body file under another name
     (looks_like_bodyfile), "utmp" for Linux login records under another
     name (looks_like_utmp), "archive" for a tarball a .gz name doesn't
-    own up to (gzipped.holds_tar — bundle.gz), else null. The import queue
+    own up to (gzipped.holds_tar — bundle.gz), "multiline" for a log whose
+    entries run over several lines (looks_like_multiline), else null.
+    "multiline" is the one answer a plugin's claim outranks, which is the
+    caller's to see to: it says how a file is laid out, not what wrote it.
+    The import queue
     asks this as it queues files added by path, the ones a name would
     leave as raw text, so the queue says how a FortiGate log, an fls
     listing or a renamed wtmp will be read before it imports — the browser
-    reads an upload's first bytes itself. Reads the first 8 KB of each (of
-    what is INSIDE a gzipped one); a path that isn't a regular file is
+    reads an upload's first bytes itself, but for the last question, which
+    it sends them here for (/api/ingest/recognise/heads). Reads the first
+    8 KB of each (of what is INSIDE a gzipped one), and up to 256 KB of one
+    that nothing else recognized; a path that isn't a regular file is
     null."""
     if len(body.paths) > BROWSE_LIST_CAP:
         raise HTTPException(400, f"At most {BROWSE_LIST_CAP} files at once")
+    patterns = _start_patterns()
 
     def kind_of(p: str) -> str | None:
         if not os.path.isfile(p):
@@ -3541,8 +3582,40 @@ def api_ingest_recognise(body: RecognisePaths):
             return "kv"
         if looks_like_bodyfile(p):
             return "bodyfile"
-        return "utmp" if looks_like_utmp(p) else None
+        if looks_like_utmp(p):
+            return "utmp"
+        return "multiline" if looks_like_multiline(p, patterns) else None
     return {"kinds": [kind_of(p) for p in body.paths]}
+
+
+# More than the import queue sends in one request (importer.js HEADS_PER_ASK).
+RECOGNISE_HEADS_CAP = 64
+
+
+@app.post("/api/ingest/recognise/heads")
+async def api_ingest_recognise_heads(files: list[UploadFile] = File(...)):
+    """Which of these uploads is a multi-line log ("multiline", else null),
+    from the start of each: the queue sends the first 256 KB of a file the
+    browser picked (multiline.PROBE_BYTES) that it would otherwise read as
+    plain text. The other content probes are a regex on the first line and
+    have a twin in merge.js; this one is a catalog of timestamp layouts and
+    the analyst's saved ones, which is not worth writing twice."""
+    if len(files) > RECOGNISE_HEADS_CAP:
+        raise HTTPException(400, f"At most {RECOGNISE_HEADS_CAP} files at once")
+    patterns = _start_patterns()
+
+    def kind_of(raw: bytes, name: str) -> str | None:
+        complete = len(raw) < multiline.PROBE_BYTES
+        if gzipped.is_gzip_bytes(raw):
+            raw, complete = gzipped.inflate_head(raw, multiline.PROBE_BYTES)
+        text, _ = decode_text_sample(raw, complete=complete)
+        first_line = Path(gzipped.routing_name(name)).suffix.lower() == ".txt"
+        return "multiline" if multiline.looks_like(text, patterns, first_line=first_line, complete=complete) else None
+    out = []
+    for f in files:
+        raw = await f.read(multiline.PROBE_BYTES)
+        out.append(await run_in_threadpool(kind_of, raw, f.filename or ""))
+    return {"kinds": out}
 
 
 class IngestJobPath(BaseModel):
@@ -3566,8 +3639,15 @@ class IngestJobPath(BaseModel):
     column_types: list[str | None] | dict[str, str] | None = None
     # iis: w3c, ncsa or native; None reads the file's name
     log_format: str | None = None
-    # secure: the year of the first line; None works it out from the file's modified time
+    # secure, multiline: the year of the first line; None works it out from the file's modified time
     year: int | None = None
+    # multiline: what an entry starts with. A layout's id (multiline.SHAPES)
+    # or a pattern in the letters a custom timestamp format is written in;
+    # neither, and any layout or saved pattern does
+    start_format: str | None = None
+    start_pattern: str | None = None
+    # multiline: mdy, dmy or ymd for a date like 03/04/24; None settles it from the file
+    date_order: str | None = None
     # json options
     flatten_mode: str = "none"
     flatten_depth: int = 0
@@ -3585,7 +3665,7 @@ class IngestJobPath(BaseModel):
 def _ingest_job_options(kind: str, *, build_fts: bool, delimiter=None, has_header=True,
                         column_types=None, log_format=None, flatten_mode="none",
                         flatten_depth=0, tables=None, folder_path=None, folder_id=None,
-                        year=None) -> dict:
+                        year=None, start_format=None, start_pattern=None, date_order=None) -> dict:
     # folder_id and folder_path ride along on every kind — the job worker
     # files each new source under them when the ingest completes
     # (Store.file_imported_sources). The routes check folder_id first
@@ -3607,11 +3687,15 @@ def _ingest_job_options(kind: str, *, build_fts: bool, delimiter=None, has_heade
                 "column_types": column_types}
     if kind == "kv":
         return {**base, "build_fts": build_fts, "column_types": column_types}
-    if kind == "secure":
+    if kind in ("secure", "multiline"):
         # Refused here, as a 400 the import window shows, as a delimiter is.
         if year is not None and not 1970 <= year <= 2100:
             raise ValueError("The year of the first line must be between 1970 and 2100")
-        return {**base, "build_fts": build_fts, "year": year}
+        if kind == "secure":
+            return {**base, "build_fts": build_fts, "year": year}
+        multiline.check_options(start_format, start_pattern, date_order)
+        return {**base, "build_fts": build_fts, "year": year, "start_format": start_format,
+                "start_pattern": start_pattern, "date_order": date_order, "patterns": _start_patterns()}
     if kind in ("plaso", "text", "utmp", "bodyfile"):
         return {**base, "build_fts": build_fts}   # one file, one table, no options
     return {**base, "build_fts": build_fts, "tables": tables or []}
@@ -3641,6 +3725,7 @@ def api_ingest_job_path(body: IngestJobPath):
                 kind, build_fts=body.build_fts, delimiter=body.delimiter,
                 has_header=body.has_header, column_types=body.column_types,
                 log_format=body.log_format, year=body.year,
+                start_format=body.start_format, start_pattern=body.start_pattern, date_order=body.date_order,
                 flatten_mode=body.flatten_mode, flatten_depth=body.flatten_depth,
                 tables=body.tables, folder_path=body.folder_path, folder_id=body.folder_id,
             ),
@@ -3663,7 +3748,10 @@ async def api_ingest_job_upload(
     flatten_depth: int = Form(0),
     tables: str | None = Form(None),         # sqlite: JSON [{table, name?, timestamp_columns?}]
     folder_id: int | None = Form(None),      # the table folder to file the tables in; None = top level
-    year: int | None = Form(None),           # secure: the year of the first line; None reads the file's date
+    year: int | None = Form(None),           # secure, multiline: the year of the first line; None reads the file's date
+    start_format: str | None = Form(None),   # multiline: see IngestJobPath
+    start_pattern: str | None = Form(None),
+    date_order: str | None = Form(None),
     modified: float | None = Form(None),     # the picked file's modified time (epoch seconds): see below
 ):
     """Upload-then-job: the HTTP transfer *is* this request (the browser
@@ -3681,7 +3769,8 @@ async def api_ingest_job_upload(
 
     `modified` is the browser's lastModified for the picked file, put on
     the spool so it keeps the original's date rather than the upload's: a
-    secure log's year is worked out from it (secureread.first_year), as it
+    secure log's year (and a multi-line log's, when its stamps have none)
+    is worked out from it (secureread.first_year), as it
     is for a file imported in place."""
     # Before the spool copy rather than after it: a folder deleted in
     # another window is refused without writing a second copy of the file.
@@ -3705,6 +3794,8 @@ async def api_ingest_job_upload(
                 has_header=has_header, column_types=types, log_format=log_format or None,
                 flatten_mode=flatten_mode, flatten_depth=flatten_depth,
                 tables=table_list, folder_id=folder_id, year=year,
+                start_format=start_format or None, start_pattern=start_pattern or None,
+                date_order=date_order or None,
             ),
         )
     except Exception as e:

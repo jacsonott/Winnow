@@ -111,7 +111,7 @@ def test_a_gz_upload_previews_and_imports_as_the_file_inside_it(page):
         assert page.locator("#modalBody .preview-tbl td", has_text="west").count() == 1
         # An archive reading is offered, for a tarball under a .gz name.
         assert page.locator("#modalBody .import-readas button").all_inner_texts() \
-            == ["Delimited", "One line per row", "Key=value", "Body file", "Secure log", "Archive"]
+            == ["Delimited", "One line per row", "Multi-line log", "Key=value", "Body file", "Secure log", "Archive"]
 
         page.locator("#modalBody .import-foot .btn.primary").click()
         page.wait_for_function("() => __winnow.S.sources.some((s) => s.name === 'hosts.csv.gz'"

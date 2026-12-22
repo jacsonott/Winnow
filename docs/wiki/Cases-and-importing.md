@@ -299,8 +299,8 @@ from the top:
 | Part | What it holds |
 | --- | --- |
 | **File** | Its name, the folder it is in, its size, *gzip* for a [gzipped single file](#gzipped-single-files), and *read in place* (added from this machine) or *uploaded when it imports*. |
-| **Read as** | Only for a file that can be read more than one way: **Delimited**, **One line per row**, **Key=value** or **Body file** for delimited and other text; **JSON** or **One line per row**; **IIS log**, **Delimited** or **One line per row**; **Key=value**, **Delimited** or **One line per row** for a [key=value log](#fortigate-and-other-fortinet-logs); **Login records** or **One line per row** for [Linux login records](#linux-login-records-wtmp-btmp-utmp); **Body file**, **Delimited** or **One line per row** for a [body file](#body-files-tsk-and-mactime); **Secure log**, **Delimited** or **One line per row** for a [secure log or auth.log](#linux-secure-logs-and-authlog); a plugin's format or **One line per row** for an uploaded file a plugin claims, with **Secure log** between them when it is named like one. Delimited and other text can also be read as a **Secure log**. A [gzipped single file](#gzipped-single-files) adds **Archive**, for a tarball whose name doesn't say so. |
-| Settings | The reader's own: **Delimiter** (with **Custom** for one you type) and **Header**, JSON's **Nested objects**, an IIS log's **Format**, a secure log's **Year**, a plugin format's options. A file read one line per row has **Split each line on a delimiter…**. Plaso files, login records, body files, key=value logs and archives have none. |
+| **Read as** | Only for a file that can be read more than one way: **Delimited**, **One line per row**, **Multi-line log**, **Key=value** or **Body file** for delimited and other text; **Multi-line log**, **Delimited** or **One line per row** for a [multi-line log](#multi-line-logs-and-stack-traces); **JSON** or **One line per row**; **IIS log**, **Delimited** or **One line per row**; **Key=value**, **Delimited** or **One line per row** for a [key=value log](#fortigate-and-other-fortinet-logs); **Login records** or **One line per row** for [Linux login records](#linux-login-records-wtmp-btmp-utmp); **Body file**, **Delimited** or **One line per row** for a [body file](#body-files-tsk-and-mactime); **Secure log**, **Delimited** or **One line per row** for a [secure log or auth.log](#linux-secure-logs-and-authlog); a plugin's format or **One line per row** for an uploaded file a plugin claims, with **Secure log** between them when it is named like one. Delimited and other text can also be read as a **Secure log**, and a text file a plugin claims as a **Multi-line log**. A [gzipped single file](#gzipped-single-files) adds **Archive**, for a tarball whose name doesn't say so. |
+| Settings | The reader's own: **Delimiter** (with **Custom** for one you type) and **Header**, JSON's **Nested objects**, an IIS log's **Format**, a secure log's **Year**, a multi-line log's **Entries start with** (and **Year** or **Dates**, when its timestamps leave them open), a plugin format's options. A file read one line per row has **Split each line on a delimiter…**. Plaso files, login records, body files, key=value logs and archives have none. |
 | **Preview** | The first 50 rows as they will import, a type picker in each column's heading where the type can be set, and a line under it saying what was detected. A SQLite file or workbook lists its **Tables** or **Sheets** here instead, to tick. |
 
 A setting is kept as you change it, and choosing another file keeps it, so
@@ -396,6 +396,7 @@ folder inside `WS01`.
 | [Linux secure logs and auth.log](#linux-secure-logs-and-authlog) | named `secure`, `auth.log`, `secure-20240505`, `auth.log.1`… | One table, a row per line, with the event, user, source IP and command read out. |
 | [Gzipped single files](#gzipped-single-files) | `.gz` over any of the above: `events.json.gz`, `auth.log.1.gz` | Whatever the file inside it gives. |
 | [Archives](#archives) | `.zip` `.tar` `.tgz`/`.tar.gz` `.tbz2` `.txz` `.bz2` `.xz` | A folder, then folder import. |
+| [Multi-line logs](#multi-line-logs-and-stack-traces) | `.log`, `.out`, `.txt`, `.1`, no extension…, recognized by their timestamps | One table, a row per entry, with the stack trace or other lines under it in `Details`. |
 | [Any other text](#plain-text-and-log-files) | `.log`, `.1`, no extension… | One row per line. |
 | [Plugin formats](#plugin-formats) | raw `$MFT` and `$J`, ESXi and UAC logs | Whatever the plugin parses. |
 
@@ -440,7 +441,8 @@ output as `.txt`, so `.txt` comes here by default; a `.txt` log wants
 **One line per row**, unless it is a
 [key=value log](#fortigate-and-other-fortinet-logs) or a
 [body file](#body-files-tsk-and-mactime), which are recognized by their first
-line.
+line, or a [multi-line log](#multi-line-logs-and-stack-traces), which is
+recognized by its timestamps.
 
 **Custom delimiter.** **Custom** splits on whatever you type in the box beside
 it: a caret, two colons, a pipe with a space on each side, a dash with a space
@@ -960,10 +962,139 @@ WHERE "Event" IN ('SSH login failed', 'SSH invalid user')
 GROUP BY 1 ORDER BY tries DESC;
 ```
 
+### Multi-line logs and stack traces
+
+An application's error log often runs an entry over several lines: a line
+with a timestamp, then the exception it reports, which has none.
+
+```
+2024-05-16 19:46:15,123 ERROR [http-nio-8080-exec-3] c.a.Checkout - Payment failed
+java.net.SocketTimeoutException: connect timed out
+        at com.acme.Checkout.pay(Checkout.java:88)
+        ... 42 more
+2024-05-16 19:46:16,004 INFO  [main] c.a.Checkout - Retrying
+```
+
+One line per row, that is five rows, and three of them say nothing about
+when they happened. Read as a **multi-line log** it is two: **a line that
+starts with a timestamp starts a row, and every other line belongs to the
+row above it**, whatever it looks like. So a search for an exception finds
+the entry with its time and level, and a tag marks the whole entry.
+
+Winnow recognizes one by itself. It looks at the start of the file (256 KB)
+for at least two lines that start with a date and time, and other lines that
+don't. A log with a timestamp on every line is still read
+[one line per row](#plain-text-and-log-files), and a `.txt` counts only when
+its first line has a timestamp too, since most `.txt` files are tables. The
+queue says *Multi-line log · a row per entry* under its name. When the first
+stack trace is further in than that, choose **Read as** →
+**Multi-line log**.
+
+The columns are the same for every multi-line log, so logs from different
+applications can be [merged](Working-with-tables.md#merging-tables) into one
+table:
+
+| Column | Holds |
+| --- | --- |
+| `Timestamp` | When the entry was logged, as a datetime (see below). |
+| `Level` | What the entry calls itself, as written: `ERROR`, `WARN`, `Severe`, PostgreSQL's `STATEMENT`… Empty when its first line has none. |
+| `Message` | The rest of the entry's first line. When the timestamp is on a line of its own, as in Oracle's alert log, the next line. |
+| `Details` | Every other line of the entry exactly as logged, with its line breaks. The [detail pane](Working-with-tables.md#the-detail-pane) shows it laid out as in the file. |
+| `Lines` | How many lines the entry takes up. Sort by it to find the stack traces. |
+| `File line` | The line of the file the entry starts on. |
+| `Timestamp (as logged)` | The start of the line exactly as written. |
+
+**Which timestamps count.** Winnow has a list of the date and time layouts
+that common loggers write, taken from their own documentation, and tries all
+of them on every line, because one file often mixes two: `catalina.out` has
+Tomcat's own beside the application's.
+
+| A line that starts like | Written by |
+| --- | --- |
+| `2024-05-16 19:46:15,123`, `2024-05-16T19:46:15.123Z`, `2024/05/16 19:46:15` | Log4j, Logback, Python, log4net, NLog, Serilog, PostgreSQL, MySQL 5.7 and later, SQL Server `ERRORLOG`, Oracle 12.2 and later, Elasticsearch, nginx, Go, Laravel |
+| `16-May-2024 19:46:15.123` | Tomcat, PHP |
+| `May 16, 2024 7:46:15 PM`, `Thu May 16 19:46:15.123 2024` | Java's own logging, WebLogic, Apache httpd, older Oracle |
+| `5/16/24 19:46:15:123` | WebSphere, .NET, Spark |
+| `20240516T194615,123` | Log4j's basic ISO layout |
+| `240516 19:46:15` | Older MySQL and MariaDB |
+| `2024 May 16 19:46:15.123` | Cisco NX-OS |
+| `2024-05-16-19.46.15.123000-240` | Db2 |
+| `May 16 19:46:15` | syslog |
+| `E0516 19:46:15.123456` | Kubernetes and other programs using klog or glog |
+
+A bracket, a quote, a syslog priority or a level may stand in front of it
+(`[2024-05-16 19:46:15] …`, `ERROR [2024-05-16 19:46:15] …`). An indented
+line never starts a row. A line with a date and no time doesn't either: too
+much ordinary text starts that way.
+
+**Entries start with**, in the file's pane, changes what counts:
+
+- **Any timestamp**, the default: any layout in the list above, and any you
+  have saved.
+- **Only the ones like** lists the layouts found in this file, when there is
+  more than one. Pick one when the other is inside the entries, such as a
+  log that prints another log's lines.
+- **Your formats** lists your saved
+  [parsing formats](Settings-and-shortcuts.md#parsing-formats), and
+  **Custom pattern…** opens a box for one you type, in the letters of
+  [Custom patterns](Derived-columns.md#custom-patterns): `dd/MM yyyy HH:mm:ss`
+  for a program that writes `16/05 2024 19:46:15`. **Save as a format…**
+  beside it keeps the pattern for every case on this machine, and from then
+  on a log whose entries start with it is recognized by itself.
+
+The line under the **Preview** says what was found: *Multi-line log ·
+420 entries in the file · starting like 2024-05-16 19:46:15,123 and
+16-May-2024 19:46:15.123*.
+
+**Time zones, years and dates.** A timestamp with an offset or a `Z` is
+converted to UTC. One with a zone's name (`CEST`, `Europe/Berlin`) or none
+is kept as logged, and the line under the preview names the zones. Two more
+settings appear only for a file that needs them:
+
+- **Year**, when its timestamps have none. Left blank, it is worked out from
+  the file's modified date, as for a
+  [secure log](#linux-secure-logs-and-authlog).
+- **Dates**, when a date such as `03/04/2024` could be read two ways:
+  **Auto**, **Month first**, **Day first** or **Year first**. **Auto** goes
+  by the other dates in the file (a 16 can't be a month, and the number that
+  changes from one day to the next is the day), then by the file's modified
+  date. When neither settles it, the pane says *assumed: no date here says
+  which*, and the import's toast says so too. Check it against an entry whose
+  date you know.
+
+**Lines before the first timestamp**, such as the end of a stack trace in a
+log that was rotated in the middle of one, are kept in a first row with no
+`Timestamp`. An entry longer than 64 KB goes on in further rows with the
+same `Timestamp` and `Level` and an empty `Timestamp (as logged)`. The
+import's toast counts both. A file in which no line starts with a timestamp
+is refused; read it **One line per row** instead. A log whose entries start
+with a time and no date (`19:46:15,123`) isn't recognized by itself, but can
+be read with **Read as** → **Multi-line log**: `Timestamp` stays empty, and
+`Timestamp (as logged)` has the time.
+
+A plugin that claims the file reads it first, as **esxi_logs** does with
+every `.log`. **Read as** → **Multi-line log** reads it with this reader
+instead.
+
+On the [Timeline](Timeline-search-and-watchlist.md), a tagged entry reads as
+its message, then its level and the line of the file it starts on.
+
+The exceptions a log reports, commonest first, in the
+[SQL pane](SQL-pane.md):
+
+```sql
+SELECT substr("Details", 1, instr("Details" || char(10), char(10)) - 1) AS exception,
+       COUNT(*) AS times, MIN("Timestamp") AS first, MAX("Timestamp") AS last
+FROM src_5
+WHERE "Level" IN ('ERROR', 'SEVERE') AND "Details" <> ''
+GROUP BY 1 ORDER BY times DESC;
+```
+
 ### Plain text and log files
 
 A file no other reader claims — `hostd.log`, `messages.1`, an extensionless
-dump — imports as raw text: one row per line, the whole line in a single
+dump — imports as raw text, unless its entries run over several lines (see
+[Multi-line logs](#multi-line-logs-and-stack-traces)): one row per line, the whole line in a single
 `Message` column, no header, nothing split. The row number is the line
 number: blank lines are kept as empty rows, and only a newline ends a line,
 so a carriage return inside a logged value can't fake an extra row. Binary
@@ -996,7 +1127,8 @@ tabs, `u_ex240501.log.gz` is an IIS log, `wtmp.gz` is login records,
 and `messages.gz` — nothing inside its name — imports one line per row.
 A file whose first line says what it is (a [key=value
 log](#fortigate-and-other-fortinet-logs), a [body
-file](#body-files-tsk-and-mactime)) is recognized from inside the
+file](#body-files-tsk-and-mactime)), or whose timestamps do (a [multi-line
+log](#multi-line-logs-and-stack-traces)), is recognized from inside the
 compressed file too.
 
 The queue says *gzip* after how the file will be read (*Delimited ·
@@ -1079,7 +1211,9 @@ right. It stays the same size whatever you pick or the scan finds.
 3. Pick **File types**. `.csv`, `.tsv`, `.tab`, `.txt`, `.psv`, `.json`, `.jsonl`,
    `.ndjson`, `.plaso`, **IIS logs**, **wtmp/btmp/utmp**, **body files**, **secure logs** and any extension an enabled plugin claims
    are on; **other text files** (off) adds every other non-binary file as raw
-   text. **IIS logs** picks up [IIS web server logs](#iis-web-server-logs) by
+   text. Any of those that reads as a
+   [multi-line log](#multi-line-logs-and-stack-traces), and any `.txt` that
+   does, comes in as one. **IIS logs** picks up [IIS web server logs](#iis-web-server-logs) by
    name, and a file named like one is read as one however it got in. A
    [FortiGate log](#fortigate-and-other-fortinet-logs) the file types let in
    is read as one: a `.txt`, or a `.log` once **other text files**, or a
@@ -1098,7 +1232,8 @@ right. It stays the same size whatever you pick or the scan finds.
    **Split other text on** is how the **other text files** type's files are
    read: blank, one line per row; with a delimiter typed, split on it as the
    Import window's [Custom delimiter](#csv-tsv-and-other-delimited-text)
-   does, with **First row is headers** off unless you tick it. It is off
+   does, with **First row is headers** off unless you tick it. A delimiter
+   typed there splits multi-line logs too, except a `.txt`. It is off
    while **other text files** is, and it doesn't change which files match.
 4. Narrow with **Patterns**: **Include** and **Exclude**, one glob per line,
    case-insensitive. A pattern containing `/` matches the path from the
@@ -1168,7 +1303,9 @@ pane. Built-in extensions always win, so no plugin can take over `.csv` or
 [body file](#body-files-tsk-and-mactime). A
 [secure log or auth.log](#linux-secure-logs-and-authlog) is the exception:
 **esxi_logs** reads those into its own layout, and **Read as** →
-**Secure log** reads one with Winnow's reader instead. Plugin
+**Secure log** reads one with Winnow's reader instead. So is a
+[multi-line log](#multi-line-logs-and-stack-traces), with **Read as** →
+**Multi-line log**. Plugin
 imports don't run as background jobs: they show an *Importing …* notice, not
 a progress row, and can't be cancelled. See [Plugins](Plugins.md).
 
@@ -1194,7 +1331,7 @@ case don't matter):
 | SrumECmd | SRUM — app resource use, network usage |
 | esxi_logs plugin | ESXi / Linux host logs |
 | systemd_journal plugin | systemd journal |
-| Winnow's own readers | IIS web logs (W3C, NCSA, IIS native), Linux login records (wtmp/btmp/utmp), Body files (TSK / mactime), Linux secure / auth.log |
+| Winnow's own readers | IIS web logs (W3C, NCSA, IIS native), Linux login records (wtmp/btmp/utmp), Body files (TSK / mactime), Linux secure / auth.log, Multi-line log |
 
 Recognition gets you:
 
@@ -1278,7 +1415,10 @@ A finished import's toast says *name: N rows imported*, plus any of:
 | *the last N bytes were not a whole login record and were left out* | A wtmp or btmp whose last record a crash cut short. |
 | *N lines were not a body file line, kept in Unparsed line* | Lines in a body file that aren't one, such as an error fls wrote into its output. |
 | *N lines were not a syslog line, kept whole in Message* | Lines in a secure log or auth.log with no syslog stamp. |
-| *no year in its stamps, so the first line was dated 2025 from the file’s modified date* | A [secure log](#linux-secure-logs-and-authlog) whose year was worked out, not set. |
+| *N lines were above the first timestamp, kept in the first row* | A [multi-line log](#multi-line-logs-and-stack-traces) that starts part way through an entry, or with a header. |
+| *entries over 64 KB go on in N more rows* | Very long entries in a multi-line log. |
+| *its dates were read month first, which nothing confirms* | A multi-line log with dates such as `03/04/2024` and nothing in it to say which number is the day. Set **Dates** in its pane if that is wrong. |
+| *no year in its stamps, so the first line was dated 2025 from the file’s modified date* | A [secure log](#linux-secure-logs-and-authlog) or multi-line log whose year was worked out, not set. |
 | *not UTF-8 — read as Windows-1252* | The whole file was Windows-1252. |
 | *N bytes not valid UTF-8, read as Windows-1252* | Stray bytes in a UTF-8 file. |
 | *N text values were not valid UTF-8 (shown with �)* | SQLite text with bad bytes. |

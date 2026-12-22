@@ -67,13 +67,13 @@ def test_a_plugins_claim_outranks_the_name(page):
         return { kinds: [up.kind, byPath.kind, other.kind],
                  up: __winnow.readAsOptions(up).map((o) => o[0]),
                  byPath: __winnow.readAsOptions(byPath).map((o) => o[0]),
-                 other: __winnow.readAsOptions(other) };
+                 other: __winnow.readAsOptions(other).map((o) => o[0]) };
       } finally { __winnow.S.pluginFormats = was; }
     }""")
     assert item["kinds"] == ["plugin", "plugin", "plugin"]
     assert item["up"] == ["plugin", "secure", "text"]
     assert item["byPath"] == ["plugin", "secure"]
-    assert item["other"] is None
+    assert item["other"] == ["plugin", "multiline"]
 
 
 DROP = """async (names) => {
@@ -178,7 +178,7 @@ def test_other_text_can_be_read_as_a_secure_log(page):
         page.wait_for_selector("#modal:not([hidden]) .import-pane .preview-tbl")
         assert page.evaluate("() => __winnow.S.importQueue[0].kind") == "text"
         assert page.locator("#modalBody .import-readas button").all_inner_texts() == [
-            "Delimited", "One line per row", "Key=value", "Body file", "Secure log"]
+            "Delimited", "One line per row", "Multi-line log", "Key=value", "Body file", "Secure log"]
         page.locator("#modalBody .import-readas button[data-key=secure]").click()
         _heads_are(page, secureread.COLUMNS)
         assert _hint(page, "web01-messages") == "Secure log · a row per line"

@@ -1764,7 +1764,10 @@ code { font-family: var(--mono); color: var(--accent); background: var(--panel);
   font-size: 12px; color: var(--text);
   white-space: nowrap; padding-top: 2px;
 }
-.detail-body dd { margin: 0; font-family: var(--mono); font-size: 12px; word-break: break-all; }
+/* pre-wrap: a value of several lines (a multi-line log's Details, a SQL
+   statement) keeps its line breaks and indents. Run together, a stack
+   trace is one paragraph nobody can read. */
+.detail-body dd { margin: 0; font-family: var(--mono); font-size: 12px; word-break: break-all; white-space: pre-wrap; tab-size: 4; }
 .detail-body dd:empty::after { content: "—"; color: var(--text-faint); }
 /* One field's copy button. Floated rather than absolutely positioned so
    the value wraps around it instead of running underneath, and reserved
@@ -2239,7 +2242,7 @@ textarea:focus { border-color: var(--accent); outline: none; }
    lead. */
 .tl-pane-cols dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; align-content: start; }
 .tl-pane-cols dt { font-size: 12px; color: var(--dim); white-space: nowrap; padding-top: 2px; }
-.tl-pane-cols dd { margin: 0; min-width: 0; font: 12px var(--mono); color: var(--text); word-break: break-all; }
+.tl-pane-cols dd { margin: 0; min-width: 0; font: 12px var(--mono); color: var(--text); word-break: break-all; white-space: pre-wrap; tab-size: 4; }
 .tl-pane-cols dd:hover .dfield-copy { visibility: visible; }
 
 /* Configure tables… (openTimelineSourceConfig): the merge builder's shape
@@ -3700,6 +3703,10 @@ select.select-search-open { border-color: var(--accent); }
 .import-pane .side-preview-foot { height: 30px; }
 .import-pane .preview-tbl { width: max-content; min-width: 100%; }
 .import-pane .preview-tbl th, .import-pane .preview-tbl td { border-top: 0; border-left: 0; }
+.import-pane .preview-tbl.clipped td { max-width: 46ch; overflow: hidden; text-overflow: ellipsis; }
+/* What a multi-line log's entries start with: as long as a timestamp, or
+   a saved format's name and pattern. */
+.import-pane .derived-row select.import-starts { flex: 0 1 330px; min-width: 0; padding: 4px 6px; font-size: 12px; text-overflow: ellipsis; }
 .import-units { display: flex; flex-direction: column; gap: 1px; padding: 4px; }
 .import-unit {
   display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 26px; padding: 2px 6px;
