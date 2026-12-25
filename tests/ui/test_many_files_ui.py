@@ -44,6 +44,7 @@ class _Server:
     def __init__(self, page):
         self.page, self.jobs, self.polls, self.scans, self.cancelled = page, [], [], [], []
         self.scan_running = False
+        self.hold, self.held = 0, []   # hold the nth poll from here until let_go
         page.route(re.compile(r"/api/ingest/jobs(\?.*)?$"), self._list)
         page.route("**/api/ingest/jobs/cancel", self._cancel)
         page.route("**/api/watchlist", lambda r: self._json(r, [{"id": 1, "value": "x"}]))
@@ -56,7 +57,16 @@ class _Server:
 
     def _list(self, route):
         self.polls.append(route.request.url)
+        if self.hold:
+            self.hold -= 1
+            if not self.hold:
+                self.held.append(route)
+                return
         self._json(route, {"jobs": self.jobs})
+
+    def let_go(self, *jobs):
+        """Answer the poll held, with what the server had when it asked."""
+        self._json(self.held.pop(), {"jobs": list(jobs)})
 
     def _cancel(self, route):
         self.cancelled.append(route.request.post_data_json["job_ids"])
@@ -124,6 +134,63 @@ def test_a_file_that_lands_alone_is_still_named(batch, until):
     srv.now(_job(1, "done"), _job(2, "running"), _job(3, "queued"))
     page.wait_for_function("() => document.getElementById('toast').textContent === 'u_ex0001.log: 10 rows imported'")
     until(page, lambda: ["u_ex0001.log", "10 rows"] in _rows(page), "its row")
+
+
+def test_a_poll_answered_late_does_not_stop_the_polling(batch, until):
+    """Files queued one after another each ask for a poll, so two can be out
+    at once. The one sent first knew of no import; answered last, it was
+    taken for the news, and nothing asked again: the file landed and never
+    reached the table list."""
+    page, srv = batch
+    srv.hold = 1
+    page.evaluate("() => __winnow.startJobsPoll()")
+    until(page, lambda: srv.held, "the first poll")
+    srv.now(_job(1, "running"))
+    asked = len(srv.polls)
+    srv.let_go()
+    srv.jobs = [_job(1, "done")]
+    until(page, lambda: len(srv.polls) > asked, "another poll")
+    page.wait_for_function("() => document.getElementById('toast').textContent === 'u_ex0001.log: 10 rows imported'")
+
+
+def test_a_poll_that_ends_the_batch_leaves_the_one_asked_for(batch, until):
+    """A file queued while the next poll was already due left it to that
+    one. Another poll then found everything before the file finished, and
+    called the due one off."""
+    page, srv = batch
+    srv.jobs, srv.hold = [_job(1, "running")], 2
+    page.evaluate("() => { __winnow.startJobsPoll(); __winnow.startJobsPoll(); }")
+    until(page, lambda: srv.held, "two polls at once")
+    page.wait_for_function("(id) => __winnow.seenJobStatus.get(id) === 'running'", arg=BASE + 1)
+    page.evaluate("() => __winnow.startJobsPoll()")   # the second file, queued now
+    srv.jobs = [_job(2, "done")]
+    srv.let_go(_job(1, "done"))
+    page.wait_for_function("(id) => __winnow.seenJobStatus.get(id) === 'done'", arg=BASE + 2)
+
+
+@pytest.mark.parametrize("first", ["loadSources(undefined, { navigate: false })", "refreshSourcesQuietly()"])
+def test_a_table_list_answered_late_does_not_undo_a_newer_one(own_page, until, first):
+    """Two imports landing close together refresh the list twice, and the
+    answer from before the second landed can be the last to arrive."""
+    with own_page() as pg:
+        held = []
+
+        def answer(route):
+            tables = route.fetch().json()
+            if not held:
+                held.append((route, tables))
+                return
+            newer = {**tables[0], "id": BASE, "name": "newer.csv", "tab_open": 0}
+            route.fulfill(status=200, content_type="application/json", body=json.dumps([*tables, newer]))
+        pg.route("**/api/sources", answer)
+        pg.evaluate(f"() => {{ window.first = __winnow.{first}; }}")
+        until(pg, lambda: held, "the first request")
+        pg.evaluate("() => __winnow.loadSources(undefined, { navigate: false })")
+        route, tables = held[0]
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(tables))
+        pg.evaluate("() => window.first")
+        assert "newer.csv" in pg.evaluate("() => __winnow.S.sources.map((s) => s.name)")
+        assert "newer.csv" in pg.locator("#sidebarList").inner_text()
 
 
 def test_a_batch_is_scanned_for_the_watchlist_once(batch, until):

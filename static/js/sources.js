@@ -5,7 +5,7 @@ in the case.
 import { recordTabVisit } from './tabhistory.js';
 import { findDefaultLayout, flushLayoutSave, placeUnorderedColumns, renderHead, saveLayout } from './columns.js';
 import { syncColumnDock } from './columndock.js';
-import { $, ROW_H, api, caseUrl, el, nameMap, pageCaseToken, post, toast } from './core.js';
+import { $, ROW_H, api, caseUrl, el, nameMap, newestOnly, pageCaseToken, post, toast } from './core.js';
 import { derivedOps, renameColumnIn } from './derived.js';
 import { hideDetailPane, syncRowOpenHint } from './detail.js';
 import { currentSpec, renderAdvancedChips, setSearchMode, updateSearchHint } from './filters.js';
@@ -29,7 +29,7 @@ import { dashDrag, loadDashboards, renderDashboardsInto, showDashboard } from '.
 import { openCaseSettings } from './settings.js';
 import { openLog } from './errlog.js';
 import { S, clearCellSelection, selClear, selCount, selFirst, specKey } from './state.js';
-import { compactCaseFile, countCell, keepingFocus, mergesUsing, openTablesManager, plural, removeRefusal, removeSource } from './tables.js';
+import { askTableList, compactCaseFile, countCell, keepingFocus, mergesUsing, openTablesManager, plural, removeRefusal, removeSource } from './tables.js';
 import { loadTags, refreshTagCounts, renderTagRibbon } from './tags.js';
 import { openTableMenu, tableMenuSeg, tableMenuStat, timeframeAcrossTables, updateFiltersButton, updateTimeRangeButton } from './timeframe.js';
 import { confirmDialog, contextMenu, dropdownMenu, modal, promptDialog, sectionPanes } from './ui.js';
@@ -804,12 +804,17 @@ export function applyPageTabsSize() {
 
  // paints the saved order onto SQL/Timeline before plugins load
 
+/* loadSources' folders, as askTableList is for its tables. */
+export const askFolders = newestOnly();
+
 export async function loadSources(select, { navigate = true, openOpts = undefined } = {}) {
+  const tablesAreNews = askTableList();
+  const foldersAreNews = askFolders();
   const [sources, merges, folders] = await Promise.all([
     api('/api/sources'), api('/api/merges'), api('/api/folders'),
   ]);
-  S.sources = [...sources, ...merges];
-  S.folders = folders;
+  if (tablesAreNews()) S.sources = [...sources, ...merges];
+  if (foldersAreNews()) S.folders = folders;
   await loadDashboards();   // populates S.dashboards for the sidebar's Dashboards section
   refreshWatchlistBadge();  // hits that landed since the analyst last looked — opening a case shows them
   const openTabs = renderTabs();

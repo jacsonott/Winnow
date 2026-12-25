@@ -2,7 +2,7 @@
 progress, and armOpCancel.
 
    Split out of the former single static/app.js — see CLAUDE.md. */
-import { $, api, caseHeaders, caseRefused, el, pageCaseToken, post, toast } from './core.js';
+import { $, api, caseHeaders, caseRefused, el, newestOnly, pageCaseToken, post, toast } from './core.js';
 import { markDashboardStale } from './dashboard.js';
 import { clientLog } from './errlog.js';
 import { offerTimestampColumns, refreshAfterDerive } from './derived.js';
@@ -69,6 +69,9 @@ const landed = { jobs: [], scan: [], heldSince: 0, offer: [], offered: new Set()
 /* The highest finished_no seen: the next poll asks only for what has
    finished since (Store.list_ingest_jobs). */
 let lastFinishedNo = 0;
+
+/* Numbers the polls (pollJobs), as two can be out at once. */
+export const askJobs = newestOnly();
 
 /* Counts case switches, so that an answer to a poll sent before one is
    not taken for the new case's. */
@@ -396,10 +399,15 @@ export async function pollJobs() {
   let pollFailed = false;
   try {
     const epoch = jobsEpoch;
+    const isNews = askJobs();
     const d = await api('/api/ingest/jobs' + (lastFinishedNo ? `?after=${lastFinishedNo}` : ''));
     // Asked of the case this window has since left: its job ids and
     // finish numbers mean nothing in the one it is in now.
     if (epoch !== jobsEpoch) { startJobsPoll(); return; }
+    // Two polls can be out at once (startJobsPoll), and this one was asked
+    // first and answered last. Taken as news it un-queued a file the other
+    // had seen, and the polling stopped with that file still importing.
+    if (!isNews()) return;
     const active = d.jobs.some((j) => j.status === 'running' || j.status === 'queued');
     for (const j of d.jobs) {
       const done = j.status === 'done' || j.status === 'error' || j.status === 'cancelled';
@@ -564,21 +572,25 @@ export async function pollJobs() {
     landed.offered.clear();
     letGoSoon(overdue.splice(0));
   }
-  // Two polls can be under way at once (startJobsPoll during a slow
-  // refresh above); they go on as one.
-  if (jobsPollTimer) { clearTimeout(jobsPollTimer); jobsPollTimer = null; }
   if (pollFailed) {
     /* Not knowing is not "nothing is running": whoever started this poll
        had a reason, and the failed poll cannot say it is over. Try again,
        backing off so a server that has gone away is asked every 15s
        rather than every 900ms. On the case list there is no case to ask
        about, and the next import starts its own poll. */
-    if (!$('app').hidden) {
-      jobsPollTimer = setTimeout(pollJobs, Math.min(POLL_MS * 2 ** pollFailures, POLL_BACKOFF_MAX_MS));
-    }
+    if (!$('app').hidden) pollAgainIn(Math.min(POLL_MS * 2 ** pollFailures, POLL_BACKOFF_MAX_MS));
     return;
   }
-  if (batchActive || ftsWatch.size > 0) jobsPollTimer = setTimeout(pollJobs, POLL_MS);
+  // With nothing left to watch, a poll already due is left alone: a file
+  // queued since this one asked may be counting on it (startJobsPoll).
+  if (batchActive || ftsWatch.size > 0) pollAgainIn(POLL_MS);
+}
+
+/* Two polls can be under way at once (startJobsPoll during a slow refresh);
+   from here they go on as one. */
+function pollAgainIn(ms) {
+  clearTimeout(jobsPollTimer);
+  jobsPollTimer = setTimeout(pollJobs, ms);
 }
 
 /* `phase` is the badge text; `cls` is its class when the two differ (a

@@ -2636,6 +2636,20 @@ see [docs/notes/README.md](README.md) for the whole set.
   The page keeps its own finished rows, as the server only sends what
   finished since the last poll; `resetJobState` forgets both, and an
   answer that belongs to the case before is dropped (`jobsEpoch`).
+- **Two polls can be out at once, and so can two refreshes of the table
+  list.** `startJobsPoll` sends one whenever none is due, which it isn't
+  while another waits on its refresh, so three files queued one after
+  another send three. Their answers can overtake each other, and each of
+  these left a file that had landed out of the list for good (once on CI;
+  with random delays put on the answers, 1 batch of three in 70, and none
+  in 225 since):
+  - An older job list or table list arriving last was taken for the news.
+    Each is numbered as it is asked and dropped if a later one has been
+    shown (`newestOnly` in core.js: `askJobs`, `askTableList`,
+    `askFolders`).
+  - A poll that found nothing left to watch called off the one already
+    due, which a file queued meanwhile was counting on. It leaves it be.
+  Anything new that asks for either list goes through the same numbering.
   `tests/ui/test_many_files_ui.py` counts the requests.
 - **The jobs panel has a Clear all, and what it will not clear is the
   point of it.** A folder import queues one job per file and every one of

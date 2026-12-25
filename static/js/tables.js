@@ -4,7 +4,7 @@
 
    Split out of the former single static/app.js — see CLAUDE.md. */
 import { tableMenuSeg, tableMenuStat } from './timeframe.js';
-import { $, api, el, post, setBusy, toast } from './core.js';
+import { $, api, el, newestOnly, post, setBusy, toast } from './core.js';
 import { writeClipboardText } from './grouping.js';
 import { openImportModal } from './importer.js';
 import { columnGroupKey, openMergeBuilder } from './merge.js';
@@ -19,9 +19,16 @@ import { cancelPendingView } from './view.js';
    here so a second opening replaces the first's rather than adding one. */
 export let tablesModalPoll = null;
 
+/* Numbers every request for the list of tables, here and in loadSources.
+   Two are out at once whenever imports land close together, and the first
+   one's answer, arriving last, took the newer table off the screen until
+   something else refreshed it. */
+export const askTableList = newestOnly();
+
 export async function refreshSourcesQuietly() {
+  const isNews = askTableList();
   const [sources, merges] = await Promise.all([api('/api/sources'), api('/api/merges')]);
-  S.sources = [...sources, ...merges];
+  if (isNews()) S.sources = [...sources, ...merges];
 }
 
 /* The search index's state, as the chip beside a table's counts says it.
