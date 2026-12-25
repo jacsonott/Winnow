@@ -228,6 +228,13 @@ update.py          The CLI front door to updater.py — --check, --dry-run,
                     case, windows reload; docs/notes/server.md).
                     The one that still works when a bad update has broken
                     the UI, since it needs no running server.
+pathlist.py        A pasted list of paths, one per line, read into the files
+                    it names (the Import window's "Paste a list of paths…",
+                    POST /api/ingest/paths/check): each line as written,
+                    then without the quotes Copy as path puts round it, and
+                    a reason for every line that can't be imported. Stdlib
+                    only, imports nothing from the app. See
+                    docs/notes/ingest.md.
 gzipped.py         One file compressed with gzip (events.json.gz,
                     auth.log.1.gz) for import — read as the file INSIDE
                     it. Routing is by name (inner_name; a .tar.gz is many

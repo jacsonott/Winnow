@@ -254,6 +254,7 @@ than seven days that are not open and hold no tags, notes or other work.
 | Drag files onto an open case | Queues them in the Import window. |
 | Drag files onto a case row on the home screen | Opens that case and queues them there. |
 | Drag files onto the rest of the home screen | Makes a [quick look](#quick-look-cases) and queues them there. |
+| **Paste a list of paths…** in the Import window | Queues every file the list names, one full path per line (see [A list of paths](#a-list-of-paths)). |
 | **Import a whole folder…** in the Import window | [Folder import](#folders-and-kape-output). |
 | Double-click a file with an association | A quick look, imported straight away. |
 | `--open` on the command line | Imports delimited files at startup. |
@@ -283,6 +284,9 @@ and the imports run in the background while you work (see
   browser opens in the first. Tick the files, then
   **Add N files**. It only works when the browser runs on the same machine
   as Winnow.
+- **Paste a list of paths…** adds many files at once by their full paths,
+  one per line, read in place the same way (see
+  [A list of paths](#a-list-of-paths)).
 - **Upload from browser…** is the browser's own picker. The file is copied
   to the server's temporary folder first, which needs the space and takes
   longer; a file over 1 GB gets a reminder to add it by path.
@@ -315,6 +319,35 @@ preview reads. JSON, SQLite and Excel previews need the whole file, so over
 tables or a workbook's sheets are read once: choosing the file again shows
 the same list without sending it again. A file added from this machine
 previews in place at any size.
+
+### A list of paths
+
+**Paste a list of paths…** in the Import window is for files that are not
+all in one folder, or are only some of what is in it: paste or type one full
+path per line. The files go in the queue like any others, read in place, so
+each can still be previewed and set up before **Import N files**.
+
+A line can be written the way other programs write it. Quotes around the
+path are taken off, so what File Explorer's **Copy as path** gives you for a
+selection pastes as it is; `~` is your home folder; blank lines are skipped;
+and a file listed twice is added once.
+
+Under the list, Winnow shows what each line names as you edit it. Lines it
+can't add come first, in red, with the line number and the reason:
+
+| Reason | What to do |
+| --- | --- |
+| *no file there* | Nothing is at that path: a typo, a file that was moved, or a drive that isn't connected. |
+| *a folder, not a file* | List the files in it, or use **Import a whole folder…**. |
+| *not a full path* | Start it from the drive or the root (`C:\Triage\…`, `\\server\share\…`, `/mnt/…`). A bare file name doesn't say which folder to look in. |
+| *no permission to read it* | The account Winnow runs as can't open the file. |
+| *not a regular file* | A pipe, socket or device from a Linux image, which holds nothing to import. |
+
+**Add N files** queues the files it found and takes you back to the Import
+window. The lines that couldn't be added stay in **Paste a list of paths…**,
+to fix and add. A list can name up to 5,000 files. Like **Add from this
+machine…**, it only works when the browser runs on the same machine as
+Winnow.
 
 ### Choosing a table folder
 
