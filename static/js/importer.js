@@ -805,11 +805,21 @@ export function openPathListModal() {
       if (!files.length) return;
       const { problems } = found;
       const before = S.importQueue.length;
+      // The start of every file no name claims is read to see what it is,
+      // which for thousands of big logs is a wait long enough to need
+      // saying, and to close the dialog in.
+      add.textContent = 'Adding…';
+      area.readOnly = true;
+      cancel.disabled = true;
       await queuePaths(files);
       if (S.importQueue[before]) importSel = String(S.importQueue[before].qid);
       S.pathListText = problems.map((p) => p.text).join('\n');
-      if (problems.length) toast(`${plural(problems.length, 'path')} could not be added. Paste a list of paths… still has ${problems.length === 1 ? 'it' : 'them'}.`, 6000);
-      openImportModal();
+      const here = frame.isConnected && !$('modal').hidden;
+      const said = [];
+      if (!here) said.push(`${plural(files.length, 'file')} added to the Import window.`);
+      if (problems.length) said.push(`${plural(problems.length, 'path')} could not be added. Paste a list of paths… still has ${problems.length === 1 ? 'it' : 'them'}.`);
+      if (said.length) toast(said.join(' '), 6000);
+      if (here) openImportModal();
     });
 
     paint();

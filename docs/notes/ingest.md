@@ -843,7 +843,10 @@ see [docs/notes/README.md](README.md) for the whole set.
   than a folder listing (`PATH_LIST_CAP`, 5,000, against
   `BROWSE_LIST_CAP`), so `queuePaths` asks `/api/ingest/recognise` in
   batches; one request over its cap is a 400 that reads as "no answer",
-  and every key=value log in the list would come in as raw text.
+  and every key=value and multi-line log in the list would come in as
+  raw text. The same question reads up to 256 KB of a log (the multi-line
+  probe), about 20 ms each, so the dialog says "Adding…" for as long as a
+  long list takes and doesn't reopen itself if it was closed meanwhile.
   Plugin-format items route per transport: path →
   `/api/ingest/plugin/path`, browser file → `/api/ingest/plugin/upload`
   (jobs/upload knows csv/json/sqlite only) — and both are *synchronous*

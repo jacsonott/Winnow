@@ -117,3 +117,25 @@ def test_a_long_list_is_asked_about_in_parts(import_window, files, fake_route):
           Array.from({ length: 2500 }, (_, i) => ({ path: `/x/${i}.log`, name: `${i}.log`, size: 1 })))""")
         assert sum(asked) == 2500 and max(asked) <= 2000
     assert page.evaluate("() => __winnow.S.importQueue.every((i) => i.kind === 'kv')")
+
+
+def test_closing_the_dialog_while_it_adds_keeps_the_files(import_window, files, until):
+    """Working out what thousands of logs are can take a minute. The dialog
+    says it is adding, and one closed meanwhile doesn't open itself again
+    over whatever the analyst went on to."""
+    page = import_window
+    held = []
+    page.route("**/api/ingest/recognise", lambda route: held.append(route))
+    try:
+        _paste(page, str(files / "fw.log"), "1 file found")
+        page.locator("#modalBody .btn.primary", has_text="Add 1 file").click()
+        until(page, lambda: held, "the recognise request")
+        assert page.locator("#modalBody .btn.primary").inner_text() == "Adding…"
+        page.locator("#modalClose").click()
+        held[0].continue_()
+        page.wait_for_function("() => __winnow.S.importQueue.length === 1")
+        page.wait_for_function("() => /1 file added to the Import window/.test(document.getElementById('toast').textContent)")
+        assert page.evaluate("() => document.getElementById('modal').hidden")
+        assert _queue(page) == [[str(files / "fw.log"), "fw.log", "kv"]]
+    finally:
+        page.unroute("**/api/ingest/recognise")
