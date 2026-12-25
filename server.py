@@ -2946,7 +2946,10 @@ def _cases_delete(case_id: int, delete_file: bool, path: str | None):
 
 @app.get("/api/sources")
 def api_sources():
-    return store().list_sources()
+    # JSONResponse as on the other large payloads (see api_rows): a case
+    # can hold thousands of tables, and this is read again as each import
+    # lands. jsonable_encoder was most of a second of it at 1,000.
+    return JSONResponse(store().list_sources())
 
 
 def _check_import_folder(folder_id: int | None) -> None:
@@ -3701,8 +3704,10 @@ def _ingest_job_options(kind: str, *, build_fts: bool, delimiter=None, has_heade
     return {**base, "build_fts": build_fts, "tables": tables or []}
 
 
-@app.post("/api/ingest/jobs/path")
-def api_ingest_job_path(body: IngestJobPath):
+def _start_path_job(body: IngestJobPath) -> dict:
+    """One file on the server's own disk, queued. HTTPException for a file
+    that can't be, in words the import windows show as they are. The table
+    folder (folder_id) is the caller's to check."""
     if not os.path.isfile(body.path):
         raise HTTPException(400, f"No file at {body.path}")
     kind = body.kind or _ingest_kind_for_path(body.path)
@@ -3717,7 +3722,6 @@ def api_ingest_job_path(body: IngestJobPath):
         raise HTTPException(400, "A sqlite import needs its tables picked first")
     if kind == "xlsx" and not body.tables:
         raise HTTPException(400, "An Excel import needs its sheets picked first")
-    _check_import_folder(body.folder_id)
     try:
         return store().start_ingest_job(
             kind, body.path, name=body.name,
@@ -3732,6 +3736,34 @@ def api_ingest_job_path(body: IngestJobPath):
         )
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+@app.post("/api/ingest/jobs/path")
+def api_ingest_job_path(body: IngestJobPath):
+    _check_import_folder(body.folder_id)
+    return _start_path_job(body)
+
+
+class IngestJobPaths(BaseModel):
+    files: list[IngestJobPath]
+    folder_id: int | None = None   # for every file, over any of its own
+
+
+@app.post("/api/ingest/jobs/paths")
+def api_ingest_job_paths(body: IngestJobPaths):
+    """jobs/path for many files in one request, for a folder import: a
+    request a file held its window open while thousands were queued one by
+    one. A file that can't be queued is in `failed` with the reason, and
+    the rest go ahead."""
+    _check_import_folder(body.folder_id)
+    queued, failed = [], []
+    for f in body.files:
+        f.folder_id = body.folder_id
+        try:
+            queued.append(_start_path_job(f)["job_id"])
+        except HTTPException as e:
+            failed.append({"path": f.path, "error": e.detail})
+    return {"queued": queued, "failed": failed}
 
 
 @app.post("/api/ingest/jobs/upload")
@@ -3804,8 +3836,21 @@ async def api_ingest_job_upload(
 
 
 @app.get("/api/ingest/jobs")
-def api_ingest_jobs():
-    return {"jobs": store().list_ingest_jobs()}
+def api_ingest_jobs(after: int = 0):
+    # JSONResponse as on the other large payloads (see api_rows): a folder
+    # import can have thousands of files waiting, and this is polled.
+    return JSONResponse({"jobs": store().list_ingest_jobs(after)})
+
+
+class IngestJobIds(BaseModel):
+    job_ids: list[int]
+
+
+@app.post("/api/ingest/jobs/cancel")
+def api_ingest_jobs_cancel(body: IngestJobIds):
+    """Cancel several at once: the jobs panel's queued row, which can stand
+    for thousands. One that has already ended is passed over."""
+    return {"cancelled": store().cancel_ingest_jobs(body.job_ids)}
 
 
 @app.post("/api/ingest/jobs/{job_id}/cancel")

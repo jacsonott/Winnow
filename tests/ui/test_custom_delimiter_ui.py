@@ -11,6 +11,8 @@ profile keeps it.
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 pytestmark = pytest.mark.ui
@@ -55,7 +57,12 @@ def fake_jobs(page, fake_route):
     def answer(route):
         sent.append(route.request.post_data_json)
         route.fulfill(status=200, content_type="application/json", body="{}")
-    with fake_route(page, "/api/ingest/jobs/path", answer):
+    def answer_many(route):   # a folder import's: every file in one request
+        files = route.request.post_data_json["files"]
+        sent.extend(files)
+        route.fulfill(status=200, content_type="application/json",
+                      body=json.dumps({"queued": list(range(len(files))), "failed": []}))
+    with fake_route(page, "/api/ingest/jobs/path", answer), fake_route(page, "/api/ingest/jobs/paths", answer_many):
         yield sent
     page.evaluate("() => { __winnow.closeModal(); __winnow.S.importQueue = []; }")
 
@@ -168,3 +175,28 @@ def test_folder_import_splits_other_text_files_and_a_profile_keeps_it(page, tmp_
         assert box.input_value() == " :: " and header.is_checked() and box.is_enabled()
     finally:
         api(f"/api/import_profiles/{prof['id']}", "DELETE")
+
+
+def test_folder_import_keeps_a_multiline_log_unless_a_delimiter_says_otherwise(page, tmp_path, fake_jobs):
+    """The scan recognizes one by its content, and the import names that
+    reader. The delimiter for other text files goes over it, but not in a
+    .txt, which is no other text file."""
+    root = tmp_path / "logs"
+    root.mkdir()
+    trace = ("2026-11-02 08:14:11 ERROR auth failed\nSystem.Exception: no route\n   at A.B()\n"
+             "2026-11-02 08:14:12 ERROR auth failed\nSystem.Exception: no route\n   at A.B()\n")
+    (root / "app.log").write_text(trace)
+    (root / "app.txt").write_text(trace)
+    for delimiter, kinds in (("", {"app.log": "multiline", "app.txt": "multiline"}),
+                             (" | ", {"app.log": "csv", "app.txt": "multiline"})):
+        fake_jobs.clear()
+        page.evaluate("(r) => __winnow.openDirectoryImportModal({ root: r })", str(root))
+        page.wait_for_selector('#modalBody .side-preview[aria-busy="false"]')
+        page.locator('#modalBody .import-types button[data-ext="*"]').click()
+        page.locator("#modalBody .import-text-split input.import-delim-custom").fill(delimiter)
+        page.wait_for_function("() => document.querySelector('#modalBody .row-actions .btn.primary')"
+                               "?.textContent === 'Import checked (2)'")
+        page.wait_for_selector('#modalBody .side-preview[aria-busy="false"]')
+        page.locator("#modalBody .row-actions .btn.primary").click()
+        page.wait_for_function("() => document.getElementById('modal').hidden")
+        assert {f["name"]: f["kind"] for f in fake_jobs} == kinds

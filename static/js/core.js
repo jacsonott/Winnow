@@ -387,6 +387,24 @@ export const dragHas = (e, type) =>
 
 /* `.cancel()` drops a call still waiting — for a caller that is about
    to do the same work at once (the search box's Enter). */
+/* For a question asked again and again, whose answers can overtake each
+   other: call it as you ask, and what it returns once the answer is here.
+   That is false when a later question has been answered already, and this
+   answer is older news to throw away. The later one was asked after
+   whatever this one was asked about, so nothing is missed. */
+export const newestOnly = () => {
+  let asked = 0;
+  let shown = 0;
+  return () => {
+    const n = ++asked;
+    return () => {
+      if (n < shown) return false;
+      shown = n;
+      return true;
+    };
+  };
+};
+
 export const debounce = (fn, ms) => {
   let t;
   const d = (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };

@@ -1360,10 +1360,18 @@ right — the same panel that shows search-index builds.
 | uploading | A browser upload's transfer, in MB. | Cancels the upload. |
 | upload failed | An upload the server could not take, and why. It stays until you dismiss it. | Dismisses the row. |
 | importing | Progress and rows so far; a multi-table job reads `name — 2/5: table`. | Cancels the import. |
-| *N* queued | Imports waiting. Two run at once. | Cancels all of them. |
+| *N* queued | Imports waiting, which start in the order they were queued. Two run at once. | Cancels all of them. |
 | done, error, cancelled | The result. Finished rows clear after a few seconds; errors stay. | Dismisses the row. |
 | out of space | An upload or import the disk filling up stopped. See [The disk is full](#the-disk-is-full). It stays until you dismiss it. | Dismisses the row. |
+| *N* finished | Files that landed, and their rows together, when there are more than 20. Files that failed keep a row each, up to 20; after that *N* more failed counts the rest, and **Case ▾ → Log…** has the reason for each. | Dismisses them all. |
 | indexing | A search index being built. | — |
+
+A folder can hold thousands of files, such as a web server's daily logs. They
+are imported in the order the folder lists them, their tables join the list as
+they land, and you can keep working meanwhile. As a guide, 1,000 IIS logs
+(400,000 rows) take about 15 seconds on a four-core machine, and 3,000 take
+about 40. One toast says when a batch is in (*1,000 files imported: 407,255
+rows*), and its tables are scanned against the watchlist together.
 
 **Clear all** dismisses every finished row and leaves running work alone.
 Reloading the page mid-import picks the jobs back up. Progress counts bytes
@@ -1404,7 +1412,9 @@ rows out, the line says they *were left in a partial table that could not
 be removed*: delete it (**Remove…** in the table's menu) once there is
 room. See [Troubleshooting](Troubleshooting.md#an-import-fails-out-of-disk-space).
 
-A finished import's toast says *name: N rows imported*, plus any of:
+A finished import's toast says *name: N rows imported* (or *N files imported:
+N rows* for several that finished together, with their warnings added up),
+plus any of:
 
 | Warning | Means |
 | --- | --- |
@@ -1442,6 +1452,12 @@ the same results, slower. The index is what makes **Contains** and
 **Advanced** search and **Search all** fast
 ([Filtering and searching](Filtering-and-searching.md)), and it takes space
 in the case file. **Case ▾ → Tables…** shows which tables have one.
+
+A case with more than 200 indexed tables stops building one for small tables
+(2,000 rows or fewer), which the Tables manager shows as **not needed**.
+Searching such a table takes a few milliseconds without an index, and
+thousands of indexes would make everything else in the case slower. **Build**
+there makes one anyway.
 
 The build works in short steps, so tagging, undo and grouping stay quick
 while it runs; on a large event log it can take a while. Closing the case

@@ -47,7 +47,7 @@ def serve_jobs(page):
     def handler(route):
         route.fulfill(status=200, content_type="application/json", body=json.dumps(served))
 
-    page.route("**/api/ingest/jobs", handler)
+    page.route("**/api/ingest/jobs*", handler)
 
     def serve(*jobs):
         served["jobs"] = list(jobs)
@@ -56,7 +56,7 @@ def serve_jobs(page):
     try:
         yield serve
     finally:
-        page.unroute("**/api/ingest/jobs")
+        page.unroute("**/api/ingest/jobs*")
         # One real poll, so the panel goes back to what the server says
         # rather than keeping the last served list on screen.
         page.evaluate("() => __winnow.startJobsPoll()")

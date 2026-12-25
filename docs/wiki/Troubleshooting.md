@@ -475,10 +475,11 @@ warnings and errors. **Errors** and **All** switch between just the errors
 and everything, and the filter box searches the messages. When an error
 arrives that you haven't seen, the **Case** button shows a dot.
 
-The log is kept in memory, the most recent 2,000 entries, and is gone when
-the server stops. Winnow does not write a log file. Everything in it is
-also printed to the terminal Winnow was started from (on standard error),
-so to keep a copy, start Winnow from a terminal and redirect it:
+The log is kept in memory, the most recent 2,000 warnings and errors and the
+most recent 2,000 other entries, and is gone when the server stops.
+Winnow does not write a log file. Everything in it is also printed to the
+terminal Winnow was started from (on standard error), so to keep a copy,
+start Winnow from a terminal and redirect it:
 
 ```bash
 python server.py 2> winnow-log.txt

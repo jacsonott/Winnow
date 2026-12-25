@@ -74,15 +74,17 @@ def test_import_checked_queues_each_file_once(page, tmp_path):
     page.evaluate("(root) => __winnow.openDirectoryImportModal({ root })", str(root))
     btn = page.locator("#modalBody button", has_text="Import checked (2)")
     btn.wait_for()
-    gate = _Gate(page, "**/api/ingest/jobs/path")
+    # One request queues them all.
+    gate = _Gate(page, "**/api/ingest/jobs/paths")
     try:
         btn.dblclick()
         gate.wait_for_first()
         gate.settle()
         assert gate.count == 1, "the second click started a second import pass"
+        assert len(gate.held[0].request.post_data_json["files"]) == 2
         gate.release()
         page.wait_for_selector("#modal[hidden]", state="attached")
-        assert gate.count == 2, f"{gate.count} imports queued for 2 files"
+        assert gate.count == 1, f"{gate.count} requests to queue 2 files"
     finally:
         gate.close()
 

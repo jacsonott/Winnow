@@ -6,8 +6,7 @@ auto-tags — never for the match, which is a full LIKE scan on a table
 with no index yet and, held under the lock (where it ran, once per
 indicator per table, inside one POST), stalled every locked read for
 the length of the scan. The lock discipline is asserted structurally
-(the _CountingLock pattern from test_search.py, plus a spy on which
-connection ran which statement) rather than by racing a thread, which
+(a _CountingLock, plus a spy on which connection ran which statement) rather than by racing a thread, which
 passes against the broken shape too.
 
 The job layer is the same scan on a thread (_iter_watchlist_scan behind
@@ -30,8 +29,8 @@ from winnow.store import DEFAULT_TAGS, Store
 
 class _CountingLock:
     """Delegates to a real lock while counting how many times it goes fully
-    unheld — i.e. how many separate units of work an operation splits into
-    (see test_search.py for the reasoning)."""
+    unheld — i.e. how many separate units of work an operation splits into.
+    Every thread's: quiet the background index builds first."""
 
     def __init__(self, inner):
         self._inner = inner

@@ -61,6 +61,26 @@ def _(env):
     return Timed(run, before=before, after=after, items=env.rows)
 
 
+MANY_FILES = 200
+
+
+@benchmark("ingest/many_small_files", reps=3,
+           note=f"{MANY_FILES} files of 200 rows, a job each as a folder import does — "
+                "what a file costs beyond its rows, and whether that grows with the case")
+def _(env):
+    fx = env.case()
+    path = events_csv(200)
+    held, before, after = _throwaway(fx)
+
+    def run():
+        store = held["store"]
+        for n in range(MANY_FILES):
+            store.start_ingest_job("csv", path, name=f"{n}.csv", options={"build_fts": False})
+        store.wait_for_ingest_job()
+
+    return Timed(run, before=before, after=after, items=MANY_FILES * 200)
+
+
 @benchmark("ingest/build_fts", reps=3,
            note="trigram index build; copies a pre-ingested case per rep")
 def _(env):

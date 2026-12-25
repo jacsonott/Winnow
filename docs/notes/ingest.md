@@ -891,13 +891,69 @@ see [docs/notes/README.md](README.md) for the whole set.
   The shell half is what keeps it quiet with UAC off, where Explorer is
   elevated too and drops work. It's only "may": a browser that was
   already open runs the window with its own rights, not Winnow's.
+- **Many small files is its own workload, and every per-file cost shows.**
+  A folder of 1,000 IIS logs (407k rows, 59 MB) took 463 s, or over an
+  hour for 3,000, where plain SQLite with a table per file took 4 s and
+  13 s. Now 11 s and 36 s (4-core Linux; in a real window 14 s and 41 s).
+  What it was, dearest first:
+  - **Any read after a schema change re-reads the whole schema.** Every
+    import creates a table and indexes, so every other connection finds
+    the schema changed, and the first thing it is asked makes it parse
+    every table, index and view in the case. An import asked about seven
+    questions on the reader pool once its rows were in, so each file cost
+    more than the one before: 0.07 s for the first hundred, 0.85 s for the
+    last. The writer made the change and has nothing to re-read, so an
+    import's own lookups run on it: `_reads_on_writer`, around
+    `_land_import` (the tail every reader shares) and `_type_past_sample`.
+    A new reader ends in `_land_import`; a new lookup in an import goes
+    inside one of those blocks. `test_an_import_never_reads_through_the_pool`.
+  - **A search index is five tables and a view, and loading a schema costs
+    with the square of how many there are**: 9 ms with 200, 150 ms with
+    1,000, 0.8 s with 2,000. Past `FTS_MANY_TABLES` (200) a table of
+    `FTS_SMALL_ROWS` (2,000) rows or fewer gets none, on import or on
+    search (`_index_not_worth_it`, which has what searching without costs:
+    nothing visible). `list_sources` says so as `fts_skipped`, so the
+    Tables manager doesn't count it as missing; **Build** there still
+    builds one (`asked`).
+  - **A dozen commits a file**, each writing whole 64 KB pages. A file of
+    `ONE_COMMIT_MAX_BYTES` (1 MB) or less is one transaction,
+    `_in_one_commit`: `Store.db` is a `_WriterConnection`, whose
+    `with self.db:` blocks commit nothing while it is `held`. Any failure
+    rolls all of it back and imports the file again the ordinary way, so
+    what a failed import keeps is still decided in one place, and a file
+    that fails is read twice. **So nothing in an import may commit by
+    hand** (`self.db.commit()`): it would end the transaction early, and
+    the second pass would import the file twice. The writer lock is held
+    while such a file is parsed (about 60 ms at most, and only after its
+    bytes have been read once, so a slow share is waited for without it).
+  - **`infer_type` tested every sampled cell.** It tests each distinct
+    value now.
+  Committing several files together was tried and bought another 7%, for
+  a failure that would have undone its neighbors; not worth it.
+- **Imports land in the order they were queued** (`_wait_for_place`). Two
+  run at once, and when both are small the later one often had its table
+  first: one log in six was out of order in a folder that lists by date.
+  An import waits, half a second at most, until the ones started before
+  it have a table.
+- **The job list is asked what is new, not for everything.** `GET
+  /api/ingest/jobs?after=N` leaves out the ones that finished no later
+  than the one numbered N (`finished_no`, which counts from the clock so
+  that a page left open across a restart isn't ahead of the server).
+  Finished jobs are kept for `INGEST_JOB_KEEP_SEC` (ten
+  minutes) and the newest `INGEST_JOB_KEEP` for good: keeping only the
+  newest 20 meant that a folder finishing thirty files a second dropped
+  failures no window had been told of. The page's half is in
+  [ui.md](ui.md) ("A batch is announced, scanned and refreshed once").
+  `POST /api/ingest/jobs/paths` queues many files in one request, and
+  `/api/ingest/jobs/cancel` cancels many.
 - **Every import runs as a background job** (`Store.start_ingest_job` /
   `_ingest_job_worker`, `POST /api/ingest/jobs/{path,upload}`, `GET
   /api/ingest/jobs`, per-job cancel) — the search-all job pattern made
-  plural, since a directory import legitimately starts many at once (a
-  semaphore caps concurrent parses at `MAX_CONCURRENT_INGESTS`; the rest
-  sit `queued`). The three `ingest_*` paths' per-BATCH `progress` callback
-  (the one backlog item 5 said nothing consumed) feeds the job record —
+  plural, since a directory import legitimately starts many at once
+  (`MAX_CONCURRENT_INGESTS` run at a time; the rest sit `queued`, without
+  a thread, until `_start_waiting_jobs` gives them one). The three
+  `ingest_*` paths' per-BATCH `progress` callback (the one backlog item 5
+  said nothing consumed) feeds the job record —
   and consuming it exposed that it never worked: `fh.tell()` on a text
   file being iterated raises "telling position disabled by next() call"
   the moment csv.reader drives the iterator. `fh.buffer.tell()` (the
