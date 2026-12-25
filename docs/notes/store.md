@@ -953,7 +953,7 @@ see [docs/notes/README.md](README.md) for the whole set.
     case opens (`_retype_number_columns`, a thread like the derived typing
     pass, joined by close()). Only text -> number, only kinds whose
     columns are inferred (`NUMBER_RETYPE_KINDS`: csv, json, sqlite, xlsx,
-    iis, kv — bodyfile, secure, plaso and utmp declare every type, and a
+    iis, kv — bodyfile, secure, multiline, plaso and utmp declare every type, and a
     plugin's or the SQL pane's `rows` table may have declared some with
     nothing recorded to say which), and only a column typed by inference:
     not one the ingest record's `column_types` names, not a TEXT_KEYS key,
