@@ -303,11 +303,16 @@ export async function pollJobs() {
       // a secure log keeps a line with no syslog header whole in Message.
       const unparsed = (j.result || []).reduce((a, r) => a + (r.unparsed_lines || 0), 0);
       const unparsedWhere = j.kind === 'secure' ? 'not a syslog line, kept whole in Message'
+        : j.kind === 'multiline' ? 'above the first timestamp, kept in the first row'
         : 'not a body file line, kept in Unparsed line';
       // A secure log's stamps carry no year: say which one the first line
       // got from the file's date, since it is an inference.
       const guessed = (j.result || []).find((r) => r.year_from === 'modified');
-      const warn = ragged || badRecs || suspect || clashes || cp1252 || recoded || undecodable || torn || unparsed;
+      // A multi-line log's 03/04/2024, with nothing in the file to say
+      // which is the day; and entries too long for one row.
+      const assumed = (j.result || []).find((r) => r.date_order_from === 'assumed');
+      const continued = (j.result || []).reduce((a, r) => a + (r.continued_rows || 0), 0);
+      const warn = ragged || badRecs || suspect || clashes || cp1252 || recoded || undecodable || torn || unparsed || assumed || continued;
       toast(`${j.name}: ${total.toLocaleString()} rows imported`
         + (ragged ? ` · ${ragged.toLocaleString()} ragged rows padded/trimmed` : '')
         + (badRecs ? ` · ${badRecs.toLocaleString()} unreadable record${badRecs === 1 ? '' : 's'} skipped` : '')
@@ -315,6 +320,8 @@ export async function pollJobs() {
         + (torn ? ` · the last ${torn.toLocaleString()} byte${torn === 1 ? ' was' : 's were'} not a whole login record and ${torn === 1 ? 'was' : 'were'} left out` : '')
         + (unparsed ? ` · ${unparsed.toLocaleString()} line${unparsed === 1 ? ' was' : 's were'} ${unparsedWhere}` : '')
         + (guessed ? ` · no year in its stamps, so the first line was dated ${guessed.syslog_year} from the file’s modified date` : '')
+        + (assumed ? ` · its dates were read ${{ mdy: 'month first', dmy: 'day first', ymd: 'year first' }[assumed.date_order]}, which nothing confirms` : '')
+        + (continued ? ` · entries over 64 KB go on in ${continued.toLocaleString()} more row${continued === 1 ? '' : 's'}` : '')
         // Many-newline fields are the signature of an unbalanced quote
         // swallowing the lines after it — a warning, not a verdict.
         + (suspect ? ` · ${suspect.toLocaleString()} row${suspect === 1 ? '' : 's'} with very long multi-line fields — check for a stray quote if the row count looks low` : '')

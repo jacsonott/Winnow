@@ -429,8 +429,11 @@ Your own timestamp layouts, such as `dd.MM.yyyy HH:mm:ss,fff` for a
 firewall that writes `14.03.2026 13:22:01,482`. Each one is listed under
 **Format** in the Add derived column dialog, in **Your formats** after the
 built-in formats, and Winnow tries them when it suggests a format for a
-column, including in the notice after an import. How to write a pattern is
-in [Custom patterns](Derived-columns.md#custom-patterns).
+column, including in the notice after an import. A log whose entries start
+with one is also recognized as a
+[multi-line log](Cases-and-importing.md#multi-line-logs-and-stack-traces) at
+import, when the format has a time as well as a date. How to write a pattern
+is in [Custom patterns](Derived-columns.md#custom-patterns).
 
 Each saved format shows its name, its pattern and a value it reads, written
 for 14 March 2026 at 13:22:01 so you can see which number is the day and
@@ -449,8 +452,8 @@ its own copy of the pattern.
 4. **Save format**.
 
 A key to the pattern letters sits under the editor. You can also save a
-pattern straight from the Add derived column dialog with **Save as a
-format…**. Parsing formats are kept on this machine, in
+pattern straight from the Add derived column dialog, or from a multi-line
+log's pane in the Import window, with **Save as a format…**. Parsing formats are kept on this machine, in
 `workspace/timestamp_formats.json`, for every case.
 
 ## Default tags for new cases

@@ -316,6 +316,21 @@ secureread.py      Linux secure logs and auth.log (/var/log/secure,
                     from the file's mtime (esxi_logs' rule), or a year the
                     analyst sets, and the year is recorded with the table.
                     Stdlib only; imports iisread. See docs/notes/ingest.md.
+multiline.py       Multi-line logs (an application's error log with its
+                    stack traces) for import — a row per entry under fixed
+                    columns: a line that starts with a timestamp starts
+                    one, every other line goes into its Details. What
+                    counts as a timestamp is SHAPES, a catalog of the
+                    layouts loggers write, each with the page that
+                    documents it, plus the analyst's saved timestamp
+                    formats; all are tried on every line, since files mix
+                    them. Recognized by content (looks_like), last of all
+                    the readers and BELOW a plugin's claim. The year, the
+                    order of a numeric date and the patterns used are
+                    recorded with the table, so a session re-import splits
+                    the file at the same lines. Stdlib only; imports
+                    iisread, secureread and timeparse. See
+                    docs/notes/ingest.md.
 defaults/          The defaults Winnow ships, as JSON rather than Python:
                     headers.json names the header sets common tools emit
                     (EvtxECmd, MFTECmd, Amcache, ...) and, per set, how to

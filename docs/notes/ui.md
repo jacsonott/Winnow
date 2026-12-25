@@ -2095,6 +2095,15 @@ see [docs/notes/README.md](README.md) for the whole set.
     preview's `delimiter`), so a detected pipe is two keystrokes from
     `" | "`. Spaces show as ␣ and tabs as ⇥ in the hint and the foot line
     (`showDelim`), because `" | "` and `"|"` look alike in a box.
+  - **A multi-line log's rows come from its preview**
+    (`buildMultilineSettings`): *Only the ones like* lists the timestamps
+    the last look at the file for any of them found, so choosing one keeps
+    the list it was chosen from, and **Year** and **Dates** show only when
+    the preview answers with one. **Custom pattern…** is a mode like
+    Custom above (`start_custom` on the item), and its box and **Save as a
+    format…** hide with `visibility` for the same reason. The preview
+    table clips its cells (`.clipped`), or one long message pushes Details,
+    the column to check here, out of sight.
   - **One line per row has a door to columns**: *Split each line on a
     delimiter…* switches to Delimited on Custom with the box focused and
     the header off, since a log rarely has one. The Read as switch to
@@ -3477,7 +3486,9 @@ see [docs/notes/README.md](README.md) for the whole set.
   stashed on the button — a multi-KB payload duplicated into an attribute
   would put the row in the DOM twice. The button is not a tab stop: forty
   of them between the pane's own buttons and the note box would bury the
-  keyboard path that exists.
+  keyboard path that exists. `dd` is `white-space: pre-wrap` (the
+  Timeline's pane too), so a stack trace or a SQL statement keeps its
+  lines; anything appended to a `dd` therefore shows its own whitespace.
 
 - **The detail pane lays out documents JSON.parse refuses, and only a
   whole-value one is addressable** (detail.js `findLooseDocuments`,

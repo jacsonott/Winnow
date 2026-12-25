@@ -1,5 +1,5 @@
 {
-  "version": 8,
+  "version": 9,
   "nicknames": [
     {
       "name": "Event logs (EvtxECmd)",
@@ -1226,6 +1226,30 @@
       "indexes": [
         "Identifier"
       ]
+    },
+    {
+      "name": "Multi-line log",
+      "columns": [
+        "Timestamp",
+        "Level",
+        "Message",
+        "Details",
+        "Lines",
+        "File line",
+        "Timestamp (as logged)"
+      ],
+      "summary": {
+        "lead": [
+          "Message"
+        ],
+        "details": [
+          "Level",
+          "File line"
+        ],
+        "labels": {
+          "File line": "line"
+        }
+      }
     }
   ]
 }

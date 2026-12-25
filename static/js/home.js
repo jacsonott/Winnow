@@ -1268,7 +1268,7 @@ async function importDroppedFiles(files, casePath) {
   try {
     const path = casePath || (await post('/api/case/quicklook/new', {})).path;
     await openCase(path);        // switches to the app and opens the case
-    queueFiles(files);
+    await queueFiles(files);     // the dialog lists what is queued when it opens
     openImportModal();
   } catch (e) { toast('Could not start the import: ' + e.message, 6000); }
 }

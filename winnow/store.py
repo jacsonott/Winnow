@@ -60,6 +60,7 @@ from . import diskspace
 from . import gzipped
 from . import iisread
 from . import kvread
+from . import multiline
 from . import bodyread
 from . import secureread
 from . import plasoread
@@ -72,6 +73,7 @@ from .paths import sqlite_header_is_wal, sqlite_peek_uri, sqlite_ro_uri, sqlite_
 from .sqlresults import SqlResults, js_str as _sql_js_str, pane_cell_json, pane_cell_text  # noqa: F401 — server.py imports pane_cell_json from here
 
 BATCH = 20_000
+BATCH_BYTES = 64 << 20   # and for rows with no bound on their size, this much of the file (_ingest_planned_lines)
 # build_fts's commits are sized by the time they hold the writer lock, not
 # by a row count: the trigram tokenizer indexes about 2-3 MB of text a
 # second, so BATCH rows of a 1.4 KB-a-row EvtxECmd export held the lock
@@ -1478,6 +1480,25 @@ def looks_like_kv_log(path: str) -> bool:
     return kvread.looks_like(text)
 
 
+def looks_like_multiline(path: str, patterns: Iterable[str] = ()) -> bool:
+    """Whether a text file reads as a log whose entries run over several
+    lines (multiline.looks_like): an application's error log, with its
+    stack traces. Asked about the same files looks_like_kv_log is, after
+    it and looks_like_bodyfile, and last because it is the least specific:
+    it says how the file is laid out, not what wrote it. For that reason
+    too it ranks below a plugin's claim, as a secure log's name does.
+    `patterns` are the analyst's saved timestamp patterns, which start an
+    entry as the built-in layouts do. A .txt, which would otherwise be
+    read as delimited, has to start with an entry."""
+    try:
+        head, ended = gzipped.head_and_end(path, multiline.PROBE_BYTES)
+    except OSError:
+        return False
+    text, _ = decode_text_sample(head, complete=ended)
+    first_line = os.path.splitext(gzipped.routing_name(path))[1].lower() == ".txt"
+    return multiline.looks_like(text, patterns, first_line=first_line, complete=ended)
+
+
 def _text_line(line: str) -> str:
     r"""One raw-text row from one line read with newline="\n": the \n
     and ONE \r before it (a CRLF file's) come off, nothing else does.
@@ -1816,7 +1837,7 @@ def _ingest_record(kind: str, **options) -> str:
     a session names rows by rid, so the re-import has to produce the same
     rows in the same order, and the defaults do not (a headerless CSV
     gains a header and every rid slides by one). `kind` names a Store
-    reader: csv, text, json, sqlite, xlsx, plaso, iis, kv, utmp, bodyfile, secure — or rows, for a table
+    reader: csv, text, json, sqlite, xlsx, plaso, iis, kv, utmp, bodyfile, secure, multiline — or rows, for a table
     produced in-process (a plugin's parser, a SQL save), which nothing
     here can re-run."""
     return json.dumps({"kind": kind, **{k: v for k, v in options.items() if v is not None}})
@@ -6105,15 +6126,117 @@ class Store:
                                 f"{'were' if n != 1 else 'was'} kept whole in the Message column")
         return rec
 
+    @reads_gzipped
+    def ingest_multiline(self, path: str, name: str | None = None, build_fts: bool = True,
+                         progress=None, cancel=None, start_format: str | None = None,
+                         start_pattern: str | None = None, patterns: Iterable[str] = (),
+                         year: int | None = None, date_order: str | None = None) -> dict:
+        """Import a log whose entries run over several lines (an error log
+        with its stack traces) as one table, a row per entry under
+        multiline.COLUMNS; multiline.py has the rule, the timestamp
+        layouts it knows and where each is documented. Nothing is checked
+        first, as with ingest_bodyfile, and a file in which no line starts
+        with a timestamp is refused.
+
+        `start_format` (a layout's id) or `start_pattern` (one written in
+        timeparse's pattern letters) holds the file to one kind of stamp.
+        With neither, every known layout starts an entry, and so does any
+        of `patterns`, the analyst's saved ones, which the caller passes
+        in since the store does not read workspace/. `year` is the first
+        entry's, for stamps with no year, and `date_order` how a numeric
+        date is read; both are worked out from the file when not given.
+
+        What was used is what the ingest record keeps: the year, the
+        order, and those saved patterns that read something. A session
+        names rows by rid, so its re-import has to split the file at the
+        same lines whatever is saved on that machine by then."""
+        name = name or os.path.basename(path)
+        if year is not None and not 1970 <= int(year) <= 2100:
+            raise ValueError("The year of the first entry must be between 1970 and 2100")
+        starts = multiline.Starts(start_format, start_pattern, patterns)
+        try:
+            modified = os.path.getmtime(path)
+        except OSError:
+            modified = None
+        planned: dict = {}
+
+        def plan_of(lines):
+            planned.update(multiline.plan(lines, starts, year=year, modified=modified, date_order=date_order))
+            return planned
+
+        def record(plan):
+            used = [f["pattern"] for f in plan["formats"] if f["pattern"]]
+            return _ingest_record("multiline", start_format=start_format or None, start_pattern=start_pattern or None,
+                                  patterns=(used or None) if not start_pattern else None,
+                                  year=plan["first_year"], date_order=plan["date_order"])
+
+        rec = self._ingest_planned_lines(
+            path, name, plan_of, multiline.rows, nothing=self._no_entries(name, start_format, start_pattern),
+            ingest=record, column_types=None, build_fts=build_fts, progress=progress, cancel=cancel,
+            lines_of=multiline.numbered_lines)
+        rec["syslog_year"], rec["year_from"] = planned.get("first_year"), planned.get("year_from")
+        rec["date_order"], rec["date_order_from"] = planned.get("date_order"), planned.get("date_order_from")
+        self._log_multiline(name, rec, planned, modified)
+        return rec
+
+    @staticmethod
+    def _no_entries(name: str, start_format: str | None, start_pattern: str | None) -> str:
+        """Why a file can't be read as a multi-line log."""
+        what = (f"in the pattern {start_pattern}" if start_pattern
+                else f"like {multiline.example_of(start_format)}" if start_format
+                else "Winnow knows")
+        return f"No line of {name} starts with a timestamp {what}, so there is nothing to split it into entries on"
+
+    @staticmethod
+    def _log_multiline(name: str, rec: dict, plan: dict, modified: float | None) -> None:
+        """What an import of a multi-line log worked out for itself."""
+        found = ", ".join(f"{f['example']} ({f['count']:,})" for f in plan["formats"])
+        wlog.record("info", f"{name}: {plan['entries']:,} entr{'ies' if plan['entries'] != 1 else 'y'}, each starting "
+                            f"with a timestamp like {found}"
+                            + (f"; {plan['others']:,} other line{'s' if plan['others'] != 1 else ''} went into the "
+                               "Details of the entry above" if plan["others"] else ""))
+        if plan["clock"]:
+            wlog.record("warn", f"{name}: its timestamps are a time with no date, so Timestamp is empty; "
+                                f"{multiline.AS_LOGGED} has them as written.")
+        if rec["year_from"] == "modified":
+            when = (time.strftime("%Y-%m-%d", time.gmtime(modified)) if modified is not None
+                    else "unknown, so today's date was used")
+            wlog.record("info", f"{name}: its timestamps carry no year, so the first entry was dated "
+                                f"{rec['syslog_year']} from the file's modified date ({when}), going up "
+                                "a year at each Dec → Jan. If that is wrong, import it again with the "
+                                f"year set; {multiline.AS_LOGGED} keeps every stamp as written.")
+        if rec["date_order_from"] == "assumed":
+            wlog.record("warn", f"{name}: nothing says which number of its dates is the day, so they were read "
+                                f"{multiline.DATE_ORDERS[rec['date_order']]}. If that is wrong, import it again with "
+                                f"Dates set; {multiline.AS_LOGGED} keeps every stamp as written.")
+        elif rec["date_order_from"] == "modified":
+            wlog.record("info", f"{name}: its dates were read {multiline.DATE_ORDERS[rec['date_order']]}, which puts the "
+                                "last of them on the day the file was last modified.")
+        if plan["zones"]:
+            wlog.record("info", f"{name}: its timestamps name a time zone ({', '.join(plan['zones'][:5])}) rather than "
+                                "an offset, so Timestamp is the time as logged, not UTC.")
+        if rec["unparsed_lines"]:
+            n = rec["unparsed_lines"]
+            wlog.record("info", f"{name}: {n:,} line{'s' if n != 1 else ''} before the first timestamp "
+                                f"{'were' if n != 1 else 'was'} kept in the first row, which has no Timestamp.")
+        if rec["continued_rows"]:
+            n = rec["continued_rows"]
+            wlog.record("warn", f"{name}: entries longer than {multiline.DETAILS_MAX_CHARS // 1024} KB go on in "
+                                f"{n:,} more row{'s' if n != 1 else ''}, under the same Timestamp and with "
+                                f"{multiline.AS_LOGGED} empty.")
+
     def _ingest_planned_lines(self, path: str, name: str, plan_of, rows_of, *, nothing: str,
                               ingest, column_types: dict[str, str] | None,
-                              build_fts: bool, progress, cancel) -> dict:
+                              build_fts: bool, progress, cancel, lines_of=iisread.logical_lines) -> dict:
         """The two-pass import of a line-shaped log whose columns aren't
         known until the whole file has been read (an IIS W3C log's #Fields:
         lines, a key=value log's keys): `plan_of(lines)` is pass one, and
         returns {"columns", "types"}; `rows_of(lines, plan, stats)` is pass
         two, one row per line aligned to them. Lines are iisread's logical
-        lines — no line ending, blank ones dropped, NUL runs split out.
+        lines — no line ending, blank ones dropped, NUL runs split out —
+        unless `lines_of` makes them another way (a multi-line log keeps
+        its blank lines, and numbers them; its rows are entries, not
+        lines).
 
         Two passes, as ingest_json: the first runs before the source
         exists, so a cancel there leaves nothing to drop; the second reads
@@ -6155,7 +6278,7 @@ class Store:
             if fh.read(1) == "":
                 raise ValueError("File is empty")
             fh.seek(0)
-            plan = plan_of(first_pass(iisread.logical_lines(fh, {})))
+            plan = plan_of(first_pass(lines_of(fh, {})))
         if not plan["columns"]:
             raise ValueError(nothing)
 
@@ -6174,20 +6297,26 @@ class Store:
         error: Exception | None = None
         fallback0 = _cp1252_fallback_count()   # pass two only, or the file counts twice
         fh = open_log()
+        written_to = 0   # how far into the file the last batch reached
         with self._ingest_synchronous_off():
             try:
-                lines = itertools.islice(iisread.logical_lines(fh, stats), counted[0])
+                lines = itertools.islice(lines_of(fh, stats), counted[0])
                 for row in rows_of(lines, plan, stats):
                     batch.append(tuple(row))
                     if len(sample) < SAMPLE_ROWS:
                         sample.append(row)
-                    if len(batch) >= BATCH:
+                    # A batch is so many rows, or so much of the file: one
+                    # entry of a multi-line log can be a whole thread dump,
+                    # and twenty thousand of those is more than memory.
+                    if len(batch) >= BATCH or (not len(batch) % 64
+                                               and fh.buffer.tell() - written_to >= BATCH_BYTES):
                         if cancel is not None and cancel():
                             raise IngestCancelled(f"Import of {name} cancelled")
                         total = self._commit_ingest_batch(insert, batch, source_id, total)
                         batch.clear()
+                        written_to = fh.buffer.tell()
                         if progress:
-                            progress(total, fh.buffer.tell(), size)
+                            progress(total, written_to, size)
                 if batch:
                     if cancel is not None and cancel():
                         raise IngestCancelled(f"Import of {name} cancelled")
@@ -6236,6 +6365,7 @@ class Store:
         rec["rows_per_sec"] = int(total / elapsed) if elapsed > 0 else 0
         rec["ragged_rows"] = stats.get("ragged", 0)
         rec["unparsed_lines"] = stats.get("unparsed", 0)
+        rec["continued_rows"] = stats.get("continued", 0)   # a multi-line log's
         rec["suspect_quote_rows"] = 0
         rec["encoding"], rec["cp1252_bytes"] = decoded["encoding"], decoded["cp1252_bytes"]
         return rec
@@ -6330,6 +6460,37 @@ class Store:
                 "unparsed_lines": plan["unparsed"], "complete": complete,
                 "syslog_year": plan["first_year"], "year_from": plan["year_from"],
                 "modified": modified}
+
+    @staticmethod
+    def preview_multiline_text(text: str, complete: bool = True, max_rows: int = 50, *,
+                               start_format: str | None = None, start_pattern: str | None = None,
+                               patterns: Iterable[str] = (), year: int | None = None,
+                               date_order: str | None = None, modified: float | None = None) -> dict:
+        """The first rows of a multi-line log as ingest_multiline would
+        make them, in preview_csv_text's shape, with what it found:
+        `formats` (multiline.plan), how many `entries` and lines `before`
+        the first of them, and what was settled for stamps with no year or
+        a numeric date. All from the sample, so for a longer file the year
+        and the order may settle differently on import. `complete` as
+        preview_iis_text's."""
+        if not text:
+            raise ValueError("File is empty")
+        physical = text.split("\n")
+        if not complete and len(physical) > 1:
+            physical.pop()
+        starts = multiline.Starts(start_format, start_pattern, patterns)
+        lines = list(multiline.numbered_lines(physical, {}))
+        plan = multiline.plan(lines, starts, year=year, modified=modified, date_order=date_order)
+        if not plan["columns"]:
+            raise ValueError(Store._no_entries("the start of this file" if not complete else "this file",
+                                               start_format, start_pattern))
+        sample = list(itertools.islice(multiline.rows(lines, plan, {}), max_rows))
+        return {"delimiter": None, "columns": sanitize_columns(plan["columns"]),
+                "sample_rows": sample, "inferred_types": list(plan["types"]),
+                "entries": plan["entries"], "unparsed_lines": plan["before"], "formats": plan["formats"],
+                "clock": plan["clock"], "zones": plan["zones"], "complete": complete,
+                "syslog_year": plan["first_year"], "year_from": plan["year_from"], "modified": modified,
+                "date_order": plan["date_order"], "date_order_from": plan["date_order_from"]}
 
     # How far past its first SAMPLE_ROWS rows an import looks for a column
     # that had nothing in them: this many runs of this many rows, spread
@@ -7401,6 +7562,7 @@ class Store:
         include_patterns: list[str] | None = None,
         exclude_patterns: list[str] | None = None,
         filename_patterns: list[str] | None = None,
+        start_patterns: Iterable[str] = (),
     ) -> dict:
         """Preview for directory import (server.py's /api/ingest/dir/scan):
         walks `root`, buckets every file it finds into "would import" or
@@ -7583,6 +7745,9 @@ class Store:
                         kind = "kv"
                     elif looks_like_bodyfile(fpath):
                         kind = "bodyfile"
+                    elif kind != "plugin" and looks_like_multiline(fpath, start_patterns):
+                        # Below a plugin's claim, as a secure log's name is.
+                        kind = "multiline"
                 matched.append({
                     **entry,
                     "kind": kind,
@@ -7610,7 +7775,7 @@ class Store:
         sat behind with no progress, no way to tell "working" from
         "crashed", and a browser tab they couldn't use meanwhile.
 
-        `kind` is 'csv' | 'text' | 'json' | 'sqlite' | 'xlsx' | 'plaso' | 'iis' | 'kv' | 'utmp' | 'bodyfile' | 'secure'. For 'sqlite',
+        `kind` is 'csv' | 'text' | 'json' | 'sqlite' | 'xlsx' | 'plaso' | 'iis' | 'kv' | 'utmp' | 'bodyfile' | 'secure' | 'multiline'. For 'sqlite',
         options['tables'] is [{table, name?, timestamp_columns?}, ...] —
         one uploaded file, one job, N sources, so the file is spooled and
         read once rather than re-uploaded per table. `delete_after` removes
@@ -7663,7 +7828,7 @@ class Store:
         that definition on the refusal — a column whose only job was never
         started would otherwise be 'building' for good."""
         if kind not in ("csv", "text", "json", "sqlite", "xlsx", "plaso", "iis", "kv", "utmp", "bodyfile",
-                        "secure", "derive"):
+                        "secure", "multiline", "derive"):
             raise ValueError(f"Unknown ingest kind: {kind}")
         try:
             size = os.path.getsize(path)
@@ -7876,6 +8041,13 @@ class Store:
                     read_path, name=job["name"], build_fts=opts.get("build_fts", True),
                     progress=progress, cancel=cancel, year=opts.get("year"),
                 )]
+            elif job["kind"] == "multiline":
+                results = [self.ingest_multiline(
+                    read_path, name=job["name"], build_fts=opts.get("build_fts", True),
+                    progress=progress, cancel=cancel, start_format=opts.get("start_format"),
+                    start_pattern=opts.get("start_pattern"), patterns=opts.get("patterns") or (),
+                    year=opts.get("year"), date_order=opts.get("date_order"),
+                )]
             elif job["kind"] == "json":
                 results = [self.ingest_json(
                     read_path, name=job["name"],
@@ -7936,7 +8108,8 @@ class Store:
                                            "first_bad_line", "key_collisions", "encoding",
                                            "cp1252_bytes", "undecodable_values",
                                            "record_layout", "torn_bytes", "unparsed_lines",
-                                           "syslog_year", "year_from")}
+                                           "syslog_year", "year_from", "date_order",
+                                           "date_order_from", "continued_rows")}
                     for r in results
                 ]
             wlog.record("info", f"Import finished: {job['name']} ({job['kind']}) — "
@@ -19336,7 +19509,7 @@ class Store:
                 "copy of it")
 
     _SESSION_READERS = ("csv", "text", "json", "sqlite", "xlsx", "plaso", "iis", "kv", "utmp", "bodyfile",
-                        "secure")
+                        "secure", "multiline")
 
     def _reimport_session_source(self, s_meta: dict) -> tuple[int | None, str | None]:
         """(source_id, None) after re-importing a session source from its
@@ -19411,6 +19584,11 @@ class Store:
                 rec = self.ingest_bodyfile(path, name=name)
             elif kind == "secure":
                 rec = self.ingest_secure(path, name=name, year=how.get("year"))
+            elif kind == "multiline":
+                rec = self.ingest_multiline(path, name=name, start_format=how.get("start_format"),
+                                            start_pattern=how.get("start_pattern"),
+                                            patterns=how.get("patterns") or (), year=how.get("year"),
+                                            date_order=how.get("date_order"))
             else:
                 rec = self.ingest_plaso(path, name=name)
         except Exception as e:
@@ -19443,7 +19621,8 @@ class Store:
             return {"kind": "bodyfile"}
         # Not secureread.name_says: a session that predates sources.ingest
         # predates the secure log reader too, so its secure or auth.log
-        # was read as text, and text is what reproduces its rows.
+        # was read as text, and text is what reproduces its rows. The same
+        # goes for a multi-line log.
         if ext in (".json", ".jsonl", ".ndjson"):
             return {"kind": "json"}
         return {"kind": "csv" if ext in DEFAULT_IMPORT_EXTENSIONS else "text"}
