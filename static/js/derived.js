@@ -1704,7 +1704,8 @@ export function buildParseFormatsEditor(sec) {
   sec.append(el('p', null,
     'Your own layouts for reading timestamps into a datetime column, for logs no built-in format reads. '
     + 'They are listed under Format in Add derived column, after the built-in formats, and Winnow tries them '
-    + 'when it suggests a format. Kept on this machine for every case; a column made with one keeps its own '
+    + 'when it suggests a format. A log whose entries start with one is imported as a multi-line log. Kept on '
+    + 'this machine for every case; a column made with one keeps its own '
     + 'copy of the pattern, so changing or deleting a format here changes no column.'));
   const list = el('div', 'tsf-list');
   list.dataset.role = 'parse-formats';

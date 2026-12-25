@@ -185,7 +185,7 @@ How a column sorts depends on its type:
 
 ## The detail pane
 
-The detail pane shows one row in full. Double-click a row, press `d`, or click the ⤢ that appears in the row's gutter when you hover over it. The pane follows the cursor as you move through the grid. It is titled with the row's Line number, and it lists every non-empty field.
+The detail pane shows one row in full. Double-click a row, press `d`, or click the ⤢ that appears in the row's gutter when you hover over it. The pane follows the cursor as you move through the grid. It is titled with the row's Line number, and it lists every non-empty field. A value that runs over several lines, such as a stack trace, keeps its line breaks.
 
 JSON and XML values are pretty-printed as an indented tree. Right-click a node in the tree for:
 

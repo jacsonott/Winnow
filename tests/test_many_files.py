@@ -62,6 +62,7 @@ SMALL = {
     "utmp": ("wtmp", _wtmp()),
     "bodyfile": ("bodyfile.txt", "0|/etc/passwd|12|r/rrw-r--r--|0|0|99|1735689600|1735689601|0|0\n"),
     "secure": ("auth.log", "Jan  2 03:04:05 host sshd[7]: Failed password for root from 10.1.1.1 port 22 ssh2\n"),
+    "multiline": ("error.log", "2026-01-02 03:04:05 ERROR no route\nSystem.Exception: no route\n   at A.B()\n2026-01-02 03:04:06 INFO up\n"),
 }
 
 

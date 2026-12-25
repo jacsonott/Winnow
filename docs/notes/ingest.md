@@ -1,4 +1,4 @@
-# Ingest: CSV, raw text, JSON, SQLite, Excel, Plaso, IIS logs, key=value logs, login records, body files, secure logs, gzipped files, archives, folders, drops, jobs
+# Ingest: CSV, raw text, JSON, SQLite, Excel, Plaso, IIS logs, key=value logs, login records, body files, secure logs, multi-line logs, gzipped files, archives, folders, drops, jobs
 
 Every path that turns a file on disk into a `src_<id>` table, and the
 background-job machinery all of them run through. Invariant #1 (source
@@ -599,6 +599,67 @@ see [docs/notes/README.md](README.md) for the whole set.
   skips. Feb 29 in a non-leap year leaves Timestamp empty; "Timestamp
   (as logged)" always keeps the raw stamp. tests/test_secure_log.py,
   tests/ui/test_secure_queue.py.
+- **A multi-line log is a row per entry, and what starts an entry is
+  looked up in a catalog, never one format settled on per file**
+  (`multiline.py`, `Store.ingest_multiline`, kind `multiline`). A line
+  that starts with a timestamp starts a row; every other line goes into
+  the row above, whatever it looks like. `SHAPES` holds the layouts, each
+  with the loggers that write it and the page (or code) that documents
+  it: adding one means adding all of that, and its `example` is a test.
+  Every layout is tried on every line because files mix them (catalina.out
+  has Tomcat's stamp and the application's): settling on the commonest
+  would fold the other's entries into it, and an event hidden under
+  another event's time is the failure to avoid here. Trying all of them
+  can at worst split an entry that quotes a full timestamp at the start of
+  a line, which shows, and which **Entries start with** in the pane fixes
+  (`start_format` holds the file to one layout, `start_pattern` to one
+  written in timeparse's letters). The analyst's saved timestamp formats
+  (`workspace/timestamp_formats.json`) are asked first, before the
+  catalog: whoever wrote `dd/MM/yyyy` knows which way round it is. The
+  store doesn't read workspace/, so every caller passes them
+  (`server._start_patterns`).
+  **Recognized by content, and last.** `looks_like` wants two dated
+  entries and a line that isn't one in the first 256 KB (`PROBE_BYTES`; a
+  server logs its whole start-up before its first exception). It ranks
+  below every built-in name and first line, and, like a secure log and
+  unlike a kv log, BELOW a plugin's claim: it says how a file is laid
+  out, not what wrote it, and esxi_logs has its own folding. A `.txt` has
+  to start with an entry, or a table with a timestamp column and one
+  wrapped cell would come in as a log. The other probes have a twin in
+  merge.js; this one has none on purpose, because the twin would be a
+  catalog plus the saved formats: `askMultiline` sends the head of each
+  upload that would otherwise be plain text to
+  `POST /api/ingest/recognise/heads`. That is why `queueFiles` is async
+  and collects its items before pushing them: whatever opens the dialog
+  has to await it, and the home screen's drop didn't (it opened on an
+  empty queue for any file that needed a probe).
+  **A date is required** with the time, so a paragraph that starts with a
+  date starts nothing. A time alone (`clock`) starts entries only in a
+  file with no dated stamp, and never by itself.
+  **Which number is the day** (`_DateOrder`) is one answer for the whole
+  file: a number past 12, then the number that moves while the other two
+  stay, then the reading that puts the last date on the day the file was
+  modified, then the usual one, which the toast and the log call a guess.
+  The year of a stamp with none is `secureread.first_year`, so both
+  readers date one file alike.
+  **The ingest record keeps what was settled**: `year`, `date_order`,
+  `start_format`/`start_pattern`, and the saved patterns that read
+  something (`patterns`, only those). A session names rows by rid, and a
+  re-import on another machine has other saved formats and another mtime;
+  without them it would split the file at other lines and move every tag.
+  `_guess_session_reader` does not guess `multiline`, for the reason it
+  doesn't guess `secure`.
+  **Entries have no size limit in the file, so there are two here.** One
+  stops growing at `DETAILS_MAX_CHARS` (64 KB, esxi_logs' figure) and goes
+  on in another row (`continued_rows`), and `_ingest_planned_lines` ends a
+  batch after `BATCH_BYTES` of file as well as after `BATCH` rows, since
+  20,000 rows of thread dumps don't fit in memory. That function takes
+  `lines_of` because the default drops blank lines, and a blank line
+  inside a trace is part of it; `numbered_lines` also numbers them, for
+  **File line** (not "Line number": the grid's own row number is that).
+  `_LEAD`'s `\s{0,8}` are bounded on purpose: two open runs of spaces side
+  by side took a line of nothing but spaces quadratic time.
+  tests/test_multiline_logs.py, tests/ui/test_multiline_queue.py.
 
 - Ragged rows are padded/trimmed to the header width, never dropped, and
   counted — `ingest_csv`'s return dict has a `ragged_rows` count surfaced to

@@ -305,11 +305,16 @@ function importedToast(jobs) {
   const unparsed = sum('unparsed_lines');
   const unparsedWhere = !one ? 'not in their file’s format, kept whole'
     : one.kind === 'secure' ? 'not a syslog line, kept whole in Message'
-      : 'not a body file line, kept in Unparsed line';
+      : one.kind === 'multiline' ? 'above the first timestamp, kept in the first row'
+        : 'not a body file line, kept in Unparsed line';
   // A secure log's stamps carry no year: say which one the first line
   // got from the file's date, since it is an inference.
   const guessed = results.filter((r) => r.year_from === 'modified');
-  const warn = ragged || badRecs || suspect || clashes || cp1252 || recoded || undecodable || torn || unparsed;
+  // A multi-line log's 03/04/2024, with nothing in the file to say
+  // which is the day; and entries too long for one row.
+  const assumed = results.filter((r) => r.date_order_from === 'assumed');
+  const continued = sum('continued_rows');
+  const warn = ragged || badRecs || suspect || clashes || cp1252 || recoded || undecodable || torn || unparsed || assumed.length || continued;
   toast((one ? `${one.name}: ${total.toLocaleString()} rows imported`
     : `${jobs.length.toLocaleString()} files imported: ${total.toLocaleString()} rows`)
     + (ragged ? ` · ${ragged.toLocaleString()} ragged rows padded/trimmed` : '')
@@ -319,6 +324,9 @@ function importedToast(jobs) {
     + (unparsed ? ` · ${unparsed.toLocaleString()} line${unparsed === 1 ? ' was' : 's were'} ${unparsedWhere}` : '')
     + (guessed.length ? (one ? ` · no year in its stamps, so the first line was dated ${guessed[0].syslog_year} from the file’s modified date`
       : ` · ${guessed.length.toLocaleString()} with no year in their stamps, dated from each file’s modified date`) : '')
+    + (assumed.length ? (one ? ` · its dates were read ${{ mdy: 'month first', dmy: 'day first', ymd: 'year first' }[assumed[0].date_order]}, which nothing confirms`
+      : ` · ${assumed.length.toLocaleString()} with dates that could be day first or month first — the log says how each was read`) : '')
+    + (continued ? ` · entries over 64 KB go on in ${continued.toLocaleString()} more row${continued === 1 ? '' : 's'}` : '')
     // Many-newline fields are the signature of an unbalanced quote
     // swallowing the lines after it — a warning, not a verdict.
     + (suspect ? ` · ${suspect.toLocaleString()} row${suspect === 1 ? '' : 's'} with very long multi-line fields — check for a stray quote if the row count looks low` : '')

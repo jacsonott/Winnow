@@ -26,7 +26,7 @@ import sqlite3
 import pytest
 from openpyxl import Workbook
 
-from winnow import bodyread, iisread, kvread, plasoread, secureread, store as store_mod, xlsxread
+from winnow import bodyread, iisread, kvread, multiline, plasoread, secureread, store as store_mod, xlsxread
 from winnow.store import IngestCancelled
 
 BATCH = 7
@@ -163,6 +163,14 @@ def _secure_make(tmp_path):
     return str(p)
 
 
+def _multiline_make(tmp_path):
+    """An entry of two or three lines to a row."""
+    p = tmp_path / "app.log"
+    p.write_text("".join(f"2026-01-02 03:14:{i % 60:02d},123 ERROR [main] {mark(i)} failed\njava.lang.Error: x\n"
+                         + "\tat com.acme.App.main(App.java:1)\n" * (i % 2) for i in range(1, N + 1)), encoding="utf-8")
+    return str(p)
+
+
 def _xlsx_make(tmp_path):
     wb = Workbook()
     ws = wb.active
@@ -240,6 +248,8 @@ READERS = {
                      poison=lambda mp, k: _poison_rows(mp, bodyread, "rows", k), keeps="parsed"),
     "secure": dict(make=_secure_make, ingest=lambda s, p, **kw: s.ingest_secure(p, **kw),
                    poison=lambda mp, k: _poison_rows(mp, secureread, "rows", k), keeps="parsed"),
+    "multiline": dict(make=_multiline_make, ingest=lambda s, p, **kw: s.ingest_multiline(p, **kw),
+                      poison=lambda mp, k: _poison_rows(mp, multiline, "rows", k), keeps="parsed"),
     "xlsx": dict(make=_xlsx_make, ingest=lambda s, p, **kw: s.ingest_xlsx_sheet(p, "Events", **kw),
                  poison=lambda mp, k: _poison_rows(mp, xlsxread, "sheet_reader", k), keeps="parsed"),
     "plaso": dict(make=_plaso_make, ingest=lambda s, p, **kw: s.ingest_plaso(p, **kw),

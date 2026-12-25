@@ -235,7 +235,9 @@ def test_unknown_extension_routes_to_text(client, tmp_path):
     assert server._ingest_kind_for_path("/x/notes.txt") == "csv"      # .txt keeps the delimited path
     assert server._ingest_kind_for_path("/x/a.csv") == "csv"
     assert server._ingest_kind_for_path("/x/a.jsonl") == "json"
-    p = _write(tmp_path, "hostd.log", LOG)
+    # A timestamp on every line: LOG's last has none, which makes it a
+    # multi-line log to a route that isn't told a kind (test_multiline_logs.py).
+    p = _write(tmp_path, "hostd.log", LOG.replace("last line", "2026-03-14T08:00:04Z last line"))
     r = client.post("/api/ingest/preview/path", json={"path": p})
     assert r.status_code == 200, r.text
     assert r.json()["columns"] == [TEXT_COLUMN] and len(r.json()["sample_rows"]) == 5

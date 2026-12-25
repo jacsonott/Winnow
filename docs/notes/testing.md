@@ -223,7 +223,7 @@ only ever offers paths that actually extract, and that a batch is
 all-or-nothing (a name collision in the fifth spec must not leave four
 columns behind).
 `test_ingest_contracts.py` holds every reader (CSV, text, JSON, IIS,
-key=value, body file, secure log, XLSX, Plaso, SQLite) to the three promises ingest_csv set,
+key=value, body file, secure log, multi-line log, XLSX, Plaso, SQLite) to the three promises ingest_csv set,
 since each carries its own copy of the code that keeps them: every row
 lands in order across batches (BATCH is shrunk so a 30-row fixture spans
 five), a cancel leaves no table, and a failure raised from the reader
@@ -334,6 +334,24 @@ over one list, then drives the queue: a path item and an upload previewed
 and imported in the year the pane shows (the upload dated from the
 browser's `lastModified`, not the spool), and **Read as** → **Secure log**
 on other text.
+`test_multiline_logs.py` covers the multi-line reader. Its load-bearing
+test is `WRITERS`: a few lines in the exact layout each logger writes
+(Log4j, Logback, Python, Tomcat, WebSphere, WebLogic, PostgreSQL, MySQL,
+Oracle, SQL Server, Db2, klog and the rest, taken from their
+documentation or from real logs), each required to be recognized and read
+an entry to a row with the right time, level and message. A new layout
+goes in there as well as in `SHAPES`. `NOT_MULTILINE` is the other half:
+CSV, one line per entry, W3C logs and prose, none of which may be
+claimed. The rest pins the date-order rules, the year, the two size
+limits (`DETAILS_MAX_CHARS`, and `BATCH_BYTES` committing by size), a
+crafted line costing no more than its length, a plugin's claim
+outranking it, and a session re-import that splits at the same lines with
+no saved formats on the machine. `tests/ui/test_multiline_queue.py` drives
+the Import window: a path item, an upload the server is asked about, the
+**Year** and **Dates** rows that come and go with the file, holding a mixed
+file to one timestamp, teaching Winnow a pattern with **Save as a
+format…**, and a log dropped on the home screen being in the dialog it
+opens.
 `test_systemd_journal.py` covers the systemd_journal plugin. Its fixtures
 in `tests/data/journal/` were written by systemd's own tools, not by the
 reader under test: `make_fixtures.py` feeds a fixed set of entries to

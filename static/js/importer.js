@@ -4,6 +4,7 @@ SQLite table picker, folder import, and OS drag-and-drop.
    Split out of the former single static/app.js — see CLAUDE.md. */
 import { $, api, debounce, dragHas, el, post, toast } from './core.js';
 import { maybeOfferAssociation } from './assoc.js';
+import { savedTimestampFormats } from './derived.js';
 import { openFolderBrowser } from './home.js';
 import { DISK_FULL_STATUS, failureReason, startJobsPoll, uploadWithProgress } from './jobs.js';
 import { ARCHIVE_IMPORT_EXTENSIONS, BODYFILE_IMPORT_TYPE, IIS_FORMAT_LABELS, IIS_IMPORT_TYPE, KV_PROBE_BYTES, PLASO_IMPORT_EXTENSIONS, RECOGNIZED_IMPORT_EXTENSIONS, SECURE_IMPORT_TYPE, SQLITE_IMPORT_EXTENSIONS, UTMP_IMPORT_TYPE, XLSX_IMPORT_EXTENSIONS, bodyfileNamed, extOf, gzipInner, iisLogFormat, importKindFor, importRoutingName, kvCandidate, looksLikeBodyfile, looksLikeKvLog, looksLikeUtmp, secureLogNamed, utmpFileKind } from './merge.js';
@@ -117,8 +118,12 @@ export const UPLOAD_ADVISORY_BYTES = 1 << 30; // 1 GB
    kind of bug nothing surfaces until the imports disagree. `fmt` overrides
    name routing for the Plugins panel's explicit per-format picker, and
    `kind` for a file recognised by its content (a key=value log, which
-   queueFiles and queuePaths ask about before they get here). */
+   queueFiles and queuePaths ask about before they get here). A multi-line
+   log is recognised by its content too, but below a plugin's claim: pass
+   its `kind` and leave `fmt` out. */
 export let queueSeq = 0;
+/* A multi-line log's settings, all of them worked out from the file. */
+const MULTILINE_AUTO = { start_format: null, start_pattern: null, start_custom: false, year: null, date_order: null };
 
 export function queueItem(transport, name, fmt = pluginFormatFor(name), kind = importKindFor(name)) {
   // qid: which item the Import dialog has chosen, kept across a reorder,
@@ -140,6 +145,10 @@ export function queueItem(transport, name, fmt = pluginFormatFor(name), kind = i
     // A secure log's columns are fixed too; the year of its first line,
     // which a traditional stamp doesn't carry, is worked out unless set.
     : kind === 'secure' ? { ...transport, name, kind, year: null, configured: true }
+    // So are a multi-line log's. What starts an entry is looked up from the
+    // file unless one kind of timestamp is picked, and so are the year and
+    // the date order, for timestamps that need them.
+    : kind === 'multiline' ? { ...transport, name, kind, ...MULTILINE_AUTO, configured: true }
     // An IIS log names its own columns; the preview can still pick another
     // of the three formats (log_format, null = the name's) and set types.
     : kind === 'iis' ? { ...transport, name, kind, log_format: null, column_types: null, configured: false }
@@ -228,9 +237,32 @@ function headText(head) {
   return new TextDecoder(enc).decode(bytes);
 }
 
+/* Which of these uploads is a multi-line log: a log whose entries run over
+   several lines, told by the timestamps its lines start with. The server
+   is asked, with the start of each file (multiline.PROBE_BYTES of it),
+   because the layouts it knows are a catalog, and the analyst's saved
+   ones are in it: a twin of that here would be the part that drifts. An
+   ask that fails leaves the files as their names say. */
+const MULTILINE_PROBE_BYTES = 256 * 1024;
+const HEADS_PER_ASK = 32;   // under server.py's RECOGNISE_HEADS_CAP
+async function askMultiline(files) {
+  const out = [];
+  for (let i = 0; i < files.length; i += HEADS_PER_ASK) {
+    const some = files.slice(i, i + HEADS_PER_ASK);
+    const fd = new FormData();
+    for (const f of some) fd.append('files', new File([f.slice(0, MULTILINE_PROBE_BYTES)], f.name));
+    try {
+      const r = await api('/api/ingest/recognise/heads', { method: 'POST', body: fd });   // eslint-disable-line no-await-in-loop
+      out.push(...r.kinds.map((k) => k === 'multiline'));
+    } catch { out.push(...some.map(() => false)); }
+  }
+  return out;
+}
+
 export async function queueFiles(files) {
   let bigNamed = null, bigCount = 0;
   const skipped = [];
+  const items = [];
   for (const f of [...files]) {
     // A name nothing claims could be a key=value log or a body file, which
     // only its first line says (looks_like_kv_log and looks_like_bodyfile
@@ -251,8 +283,15 @@ export async function queueFiles(files) {
       }
     }
     if (f.size >= UPLOAD_ADVISORY_BYTES) { bigCount++; bigNamed = bigNamed || f; }
-    S.importQueue.push(item);
+    items.push(item);
   }
+  // What would be read as plain text, or is a .txt: the last question.
+  const plain = items.filter((it) => it.kind === 'text' || (it.kind === 'csv' && kvCandidate(it.name)));
+  const multi = plain.length ? await askMultiline(plain.map((it) => it.file)) : [];
+  plain.forEach((it, i) => {
+    if (multi[i]) items[items.indexOf(it)] = queueItem({ file: it.file }, it.name, null, 'multiline');
+  });
+  S.importQueue.push(...items);
   if (skipped.length) {
     const names = skipped.slice(0, 3).join(', ') + (skipped.length > 3 ? ', …' : '');
     toast(`Skipped ${skipped.length} binary file${skipped.length === 1 ? '' : 's'} (not text): ${names}`, 6000);
@@ -288,12 +327,15 @@ export async function queuePaths(entries) {
       // 'archive' is in the list for one case only: a .gz that holds a
       // tar under a name that doesn't say so (bundle.gz). Many files, so
       // it queues as an archive and expands, like any tarball.
-      ask.forEach((e, i) => { if (['kv', 'bodyfile', 'utmp', 'archive'].includes(r.kinds[i])) byContent.set(e, r.kinds[i]); });
+      ask.forEach((e, i) => { if (['kv', 'bodyfile', 'utmp', 'multiline', 'archive'].includes(r.kinds[i])) byContent.set(e, r.kinds[i]); });
     } catch { /* read as their names say */ }
   }
   for (const e of entries) {
     const transport = { path: e.path, size: e.size };
-    S.importQueue.push(byContent.has(e) ? queueItem(transport, e.name, null, byContent.get(e)) : queueItem(transport, e.name));
+    const kind = byContent.get(e);
+    // Only a multi-line log leaves a plugin its claim (queueItem).
+    S.importQueue.push(!kind ? queueItem(transport, e.name)
+      : queueItem(transport, e.name, kind === 'multiline' ? undefined : null, kind));
   }
 }
 
@@ -362,7 +404,7 @@ export function fetchPreview(item, fields) {
   if (fields.kind === 'utmp') fd.append('size', String(item.file.size));
   // A secure log: nor does a head carry the file's date, which the year of
   // its first line is worked out from (a path preview reads it off the disk).
-  if (fields.kind === 'secure') fd.append('modified', String(item.file.lastModified / 1000));
+  if (fields.kind === 'secure' || fields.kind === 'multiline') fd.append('modified', String(item.file.lastModified / 1000));
   for (const [k, v] of Object.entries(fields)) if (v != null) fd.append(k, String(v));
   return api(url, { method: 'POST', body: fd });
 }
@@ -414,6 +456,7 @@ export function queueReadingHint(item) {
     case 'plaso': return 'Plaso · one timeline table';
     case 'utmp': return `Login records · ${utmpFileKind(importRoutingName(item.name)) || 'wtmp/btmp/utmp'}`;
     case 'bodyfile': return 'Body file · a row per file';
+    case 'multiline': return 'Multi-line log · ' + (item.start_custom && item.start_pattern ? `entries start ${item.start_pattern}` : 'a row per entry');
     case 'secure': return 'Secure log · ' + (item.year ? `first line in ${item.year}` : 'a row per line');
     case 'archive': return 'Archive · expands on import';
     default: return 'Delimited · ' + delimHint(item) + (item.has_header === false ? ' · no header' : '');
@@ -650,7 +693,7 @@ export function buildEmptyQueuePane(pane) {
   box.append(
     el('div', 'import-empty-title', 'Drop files here'),
     el('p', 'fb-help', 'or anywhere on the window — or add them with the buttons below. “Add from this machine…” reads a file where it is, which is the fast way for anything large.'),
-    el('p', 'fb-help', 'CSV and other delimited text, JSON and JSON Lines, SQLite, Excel, Plaso, IIS logs, key=value logs such as FortiGate’s, Linux wtmp and btmp login records, Linux secure logs and auth.log, TSK body files, and zip or tar archives each import their own way; any other text file imports one line per row.'),
+    el('p', 'fb-help', 'CSV and other delimited text, JSON and JSON Lines, SQLite, Excel, Plaso, IIS logs, key=value logs such as FortiGate’s, Linux wtmp and btmp login records, Linux secure logs and auth.log, TSK body files, and zip or tar archives each import their own way. A log whose entries run over several lines, such as an error log with its stack traces, imports one entry per row; any other text file imports one line per row.'),
     el('p', 'fb-help', 'A single file compressed with gzip — events.json.gz, auth.log.1.gz — is read as the file inside it, by the same reader it would have had uncompressed.'));
   pane.append(box);
 }
@@ -669,7 +712,9 @@ export function buildEmptyQueuePane(pane) {
    be text (`last` output saved under the name). Delimited and other text
    can be read as a secure log, for messages or a copy saved under another
    name, and a secure log or auth.log a plugin claims can be read by the
-   built-in reader instead. A gzipped single file adds one more: Archive,
+   built-in reader instead. Delimited and other text, and any text file a
+   plugin claims, can be read as a multi-line log, for one whose first
+   entry with more than one line is a long way in. A gzipped single file adds one more: Archive,
    for a tarball under a name that doesn't say so (collection.gz).
    Kinds with no other reading (SQLite, Excel, Plaso, archives) have no
    switch. */
@@ -687,8 +732,10 @@ export function readAsOptions(item) {
   const kv = ['kv', 'Key=value', 'A column per key, each line’s values under its own keys (FortiGate and other Fortinet logs)'];
   const body = ['bodyfile', 'Body file', 'A row per file from an fls -m or mactime body file, its four times in UTC'];
   const secure = ['secure', 'Secure log', 'Linux /var/log/secure or auth.log: the syslog header split into columns, and the sshd, sudo, su and PAM events read out'];
+  const multi = ['multiline', 'Multi-line log', 'A row per entry: a line that starts with a timestamp, and the lines below it that don’t, such as an exception and its stack trace'];
   switch (base.kind) {
-    case 'csv': case 'text': return [delimited, lines, kv, body, secure, ...archive];
+    case 'csv': case 'text': return [delimited, lines, multi, kv, body, secure, ...archive];
+    case 'multiline': return [multi, delimited, lines, ...archive];
     case 'kv': return [kv, delimited, lines, ...archive];
     case 'bodyfile': return [body, delimited, lines, ...archive];
     case 'secure': return [secure, delimited, lines, ...archive];
@@ -700,7 +747,8 @@ export function readAsOptions(item) {
     // built-in reader its name would have had without the plugin.
     case 'plugin': {
       const plugin = ['plugin', pluginFormatById(base.format_id)?.label || base.format_id, 'Read by the plugin that claims this file'];
-      const own = secureLogNamed(importRoutingName(item.name)) ? [secure] : [];
+      const own = secureLogNamed(importRoutingName(item.name)) ? [secure]
+        : importKindFor(item.name) === 'text' ? [multi] : [];
       if (item.path) return own.length || archive.length ? [plugin, ...own, ...archive] : null;
       return [plugin, ...own, lines, ...archive];
     }
@@ -716,7 +764,7 @@ export function switchKind(item, to) {
   if (item.kind === to) return;
   if (!item.queuedAs) item.queuedAs = { kind: item.kind, format_id: item.format_id, options: item.options };
   const reset = { delimiter: null, delim_mode: null, custom_text: null, has_header: true, column_types: null,
-                  log_format: null, format_id: null, options: null, year: null };
+                  log_format: null, format_id: null, options: null, ...MULTILINE_AUTO };
   if (to === 'text') Object.assign(item, reset, { kind: 'text', has_header: false, configured: true });
   else if (to === 'csv') Object.assign(item, reset, { kind: 'csv', configured: true });
   else if (to === 'iis') Object.assign(item, reset, { kind: 'iis', configured: false });
@@ -724,6 +772,7 @@ export function switchKind(item, to) {
   else if (to === 'utmp') Object.assign(item, reset, { kind: 'utmp', configured: true });
   else if (to === 'bodyfile') Object.assign(item, reset, { kind: 'bodyfile', configured: true });
   else if (to === 'secure') Object.assign(item, reset, { kind: 'secure', configured: true });
+  else if (to === 'multiline') Object.assign(item, reset, { kind: 'multiline', configured: true });
   else if (to === 'json') Object.assign(item, reset, { kind: 'json', flatten_mode: 'none', flatten_depth: 1, configured: false });
   // A gzipped file that turns out to be a tarball: it expands on import
   // and Import a folder opens on what it held, with nothing to set here.
@@ -797,6 +846,7 @@ export function buildQueueItemPane(pane, item, changed) {
   else if (item.kind === 'utmp') buildUtmpSettings(ctx);
   else if (item.kind === 'bodyfile') buildBodyfileSettings(ctx);
   else if (item.kind === 'secure') buildSecureSettings(ctx);
+  else if (item.kind === 'multiline') buildMultilineSettings(ctx);
   else if (UNIT_KINDS.includes(item.kind)) buildUnitSettings(ctx);
   else if (item.kind === 'plugin') buildPluginSettings(ctx);
   else buildFixedSettings(ctx);
@@ -1113,6 +1163,155 @@ export function buildSecureSettings(ctx) {
   });
 }
 
+/* A multi-line log: the columns are fixed, and what starts an entry is
+   looked up from the file (multiline.Starts: every layout Winnow knows,
+   and the analyst's saved ones), so there is nothing that has to be set.
+   What can be: holding the file to one of the timestamps found in it, for
+   a log whose own text starts a line with another; a pattern for a layout
+   nobody listed; and, only for timestamps that leave them open, the year
+   and which way round a numeric date is. Those two rows come and go with
+   the preview's answer. */
+export const DATE_ORDERS = [['auto', 'Auto', 'Worked out from the file’s own dates'],
+  ['mdy', 'Month first', '05/16/2024'], ['dmy', 'Day first', '16/05/2024'], ['ymd', 'Year first', '24/05/16']];
+
+export function buildMultilineSettings(ctx) {
+  const { item, settings } = ctx;
+  ctx.note('A log whose entries run over several lines, such as an application’s error log with its stack traces. A line that starts with a timestamp starts a new row, and every other line belongs to the row above it: it is kept in Details as logged, so an exception stays with the error it came from. Message is the first line without its timestamp, and Timestamp (as logged) the timestamp as written.');
+
+  const pick = el('select', 'import-starts');
+  pick.setAttribute('aria-label', 'Entries start with');
+  const pattern = el('input', 'import-delim-custom import-start-pattern');
+  pattern.type = 'text';
+  pattern.spellcheck = false;
+  pattern.autocomplete = 'off';
+  pattern.placeholder = 'dd/MM/yyyy HH:mm:ss';
+  pattern.setAttribute('aria-label', 'Custom timestamp pattern');
+  pattern.title = 'The timestamp each entry starts with, in the same letters as a saved timestamp format: '
+    + 'yyyy MM dd for the date, HH mm ss for the time, fff for a fraction, tt for AM or PM. '
+    + 'A bracket or quote in front of it doesn’t need writing.';
+  pattern.value = item.start_custom ? item.start_pattern || '' : '';
+  const save = el('button', 'btn ghost import-split', 'Save as a format…');
+  save.type = 'button';
+  save.title = 'Keep this pattern for every case on this machine: a log that starts its entries with it is then recognized by itself';
+  settings.append(paneRow('Entries start with', pick, pattern, save));
+
+  let found = [];    // what the last preview that looked for any timestamp found
+  let saved = [];
+  // The select's value: '' any, 'f:' a layout, 'p:' a saved pattern, or custom.
+  const chosen = () => (item.start_custom ? 'custom' : item.start_format ? 'f:' + item.start_format
+    : item.start_pattern ? 'p:' + item.start_pattern : '');
+  function paintPick() {
+    pick.replaceChildren(new Option('Any timestamp', ''));
+    const group = (label, options) => {
+      if (!options.length) return;
+      const g = el('optgroup');
+      g.label = label;
+      g.append(...options);
+      pick.append(g);
+    };
+    // One layout in the whole file: holding it to that changes nothing.
+    const only = found.filter((f) => !f.pattern && (found.length > 1 || f.id === item.start_format));
+    group('Only the ones like', only.map((f) => new Option(f.example, 'f:' + f.id)));
+    const yours = saved.map((f) => new Option(`${f.name} — ${f.pattern}`, 'p:' + f.pattern));
+    if (item.start_pattern && !item.start_custom && !saved.some((f) => f.pattern === item.start_pattern)) {
+      yours.push(new Option(item.start_pattern, 'p:' + item.start_pattern));
+    }
+    group('Your formats', [...yours, new Option('Custom pattern…', 'custom')]);
+    pick.value = chosen();
+    const custom = item.start_custom;
+    pattern.style.visibility = custom ? 'visible' : 'hidden';
+    save.style.visibility = custom && item.start_pattern && !saved.some((f) => f.pattern === item.start_pattern) ? 'visible' : 'hidden';
+  }
+  pick.onchange = () => {
+    const v = pick.value;
+    item.start_custom = v === 'custom';
+    item.start_format = v.startsWith('f:') ? v.slice(2) : null;
+    item.start_pattern = v.startsWith('p:') ? v.slice(2) : v === 'custom' ? pattern.value.trim() || null : null;
+    paintPick();
+    if (item.start_custom) pattern.focus();
+    ctx.changed();
+    reload();
+  };
+  const reloadSoon = debounce(() => reload(), 300);
+  pattern.oninput = () => {
+    item.start_pattern = pattern.value.trim() || null;
+    paintPick();
+    ctx.changed();
+    reloadSoon();
+  };
+  save.onclick = async () => {
+    const name = await promptDialog('Name this format. It joins the Format list for every case on this machine, and a log '
+      + 'whose entries start with it is recognized as a multi-line log.', item.start_pattern, { okLabel: 'Save format' });
+    if (name == null || !name.trim()) return;
+    try {
+      await post('/api/timestamp_formats', { name: name.trim(), pattern: item.start_pattern });
+      saved = await savedTimestampFormats();
+    } catch (e) { toast('Could not save the format: ' + e.message, 6000); return; }
+    toast(`Saved the format “${name.trim()}”`);
+    paintPick();
+  };
+
+  const yearInput = el('input', 'import-depth import-year');
+  yearInput.type = 'number';
+  yearInput.min = '1970';
+  yearInput.max = '2100';
+  yearInput.placeholder = 'auto';
+  yearInput.value = item.year ? String(item.year) : '';
+  yearInput.setAttribute('aria-label', 'Year of the first entry');
+  const yearHint = el('span', 'import-file-how import-year-hint');
+  const yearRow = paneRow('Year', yearInput, yearHint);
+  yearInput.oninput = debounce(() => {
+    const y = parseInt(yearInput.value, 10);
+    const ok = y >= 1970 && y <= 2100;
+    if ((ok ? y : null) === item.year) return;
+    item.year = ok ? y : null;
+    ctx.changed();
+    reload();
+  }, 300);
+  const order = tableMenuSeg(DATE_ORDERS, () => item.date_order || 'auto', (key) => {
+    item.date_order = key === 'auto' ? null : key;
+    order.paint();
+    ctx.changed();
+    reload();
+  }, 'import-date-order');
+  const orderHint = el('span', 'import-file-how import-year-hint');
+  const orderRow = paneRow('Dates', order.seg, orderHint);
+  yearRow.hidden = orderRow.hidden = true;
+  settings.append(yearRow, orderRow);
+  paintPick();
+  savedTimestampFormats().then((f) => { saved = f; if (pick.isConnected) paintPick(); }).catch(() => {});
+
+  const count = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+  const reload = previewRunner(ctx, () => fetchPreview(item, {
+    kind: 'multiline', start_format: item.start_format, start_pattern: item.start_pattern,
+    year: item.year, date_order: item.date_order,
+  }), (res) => {
+    if (!item.start_format && !item.start_pattern) { found = res.formats; paintPick(); }
+    // Clipped, with the whole cell in its tooltip: one long message would
+    // push Details, which is what there is to check here, out of sight.
+    const table = previewTable(res.columns, res.sample_rows, (i) => el('div', 'count', res.inferred_types[i]));
+    table.classList.add('clipped');
+    for (const td of table.querySelectorAll('td')) if (td.textContent.length > 40) td.title = td.textContent.slice(0, 2000);
+    ctx.rows.replaceChildren(table);
+    yearRow.hidden = res.syslog_year == null;
+    yearHint.textContent = res.year_from === 'set' ? 'of the first entry, as set'
+      : `of the first entry · blank: ${res.syslog_year}, from the file’s modified date`
+        + (res.modified ? ` (${new Date(res.modified * 1000).toISOString().slice(0, 10)})` : '');
+    orderRow.hidden = res.date_order == null;
+    const name = (DATE_ORDERS.find((d) => d[0] === res.date_order) || ['', ''])[1].toLowerCase();
+    orderHint.textContent = res.date_order_from === 'set' ? ''
+      : res.date_order_from === 'dates' ? `${name}, going by the file’s dates`
+        : res.date_order_from === 'modified' ? `${name}, going by the file’s modified date`
+          : `${name}, assumed: no date here says which`;
+    const parts = [`Multi-line log · ${count(res.entries, 'entry', 'entries')} in ${res.complete ? 'the file' : 'the start of the file'}`,
+                   `starting like ${res.formats.slice(0, 3).map((f) => f.example).join(' and ')}`];
+    if (res.clock) parts.push('no date in them, so Timestamp stays empty');
+    if (res.zones.length) parts.push(`times as logged, in ${res.zones.slice(0, 3).join(', ')}`);
+    if (res.unparsed_lines) parts.push(`${count(res.unparsed_lines, 'line', 'lines')} before the first, kept in a row with no Timestamp`);
+    ctx.footLine(parts.join(' · ') + encodingNote(res), res.clock);
+  });
+}
+
 /* The type picker in a preview column's heading. */
 export function typeSelect(value, onPick) {
   const sel = el('select');
@@ -1386,6 +1585,9 @@ export async function importQueued(queue, folderId = null) {
             column_types: item.column_types || null,
             log_format: item.log_format || null,
             year: item.year || null,
+            start_format: item.start_format || null,
+            start_pattern: item.start_pattern || null,
+            date_order: item.date_order || null,
             flatten_mode: item.flatten_mode || 'none',
             flatten_depth: item.flatten_depth || 0,
             tables: item.tables || null,
@@ -1401,8 +1603,9 @@ export async function importQueued(queue, folderId = null) {
     const fd = new FormData();
     fd.append('file', item.file);
     if (folderId != null) fd.append('folder_id', String(folderId));
-    // The spool keeps the picked file's date rather than the upload's (a
-    // secure log's year is worked out from it, as for a file read in place).
+    // The spool keeps the picked file's date rather than the upload's (the
+    // year of a log whose stamps have none is worked out from it, as for a
+    // file read in place).
     fd.append('modified', String(item.file.lastModified / 1000));
     if (item.kind === 'plugin') {
       // jobs/upload's start_ingest_job knows csv/json/sqlite only —
@@ -1427,7 +1630,7 @@ export async function importQueued(queue, folderId = null) {
     } else {
       if (item.delimiter) fd.append('delimiter', item.delimiter);
       if (item.log_format) fd.append('log_format', item.log_format);
-      if (item.year) fd.append('year', String(item.year));
+      for (const k of ['year', 'start_format', 'start_pattern', 'date_order']) if (item[k]) fd.append(k, String(item[k]));
       fd.append('has_header', item.has_header ? 'true' : 'false');
       if (item.column_types) fd.append('column_types', JSON.stringify(item.column_types));
     }
@@ -1740,7 +1943,7 @@ export async function openDirectoryImportModal(state = {}) {
     for (const ext of defaultImportExtensions().concat(['*'])) {
       const chip = el('button', 'btn ghost', importTypeLabel(ext));
       chip.dataset.ext = ext;
-      if (ext === '*') chip.title = 'Any other file that is not binary, imported as raw text — one line per row';
+      if (ext === '*') chip.title = 'Any other file that is not binary, imported as raw text — one line per row, or one entry per row for a log whose entries run over several lines';
       if (ext === IIS_IMPORT_TYPE) chip.title = 'IIS web server logs, recognised by name: u_ex…, ex…, nc…, in….log';
       if (ext === UTMP_IMPORT_TYPE) chip.title = 'Linux login records, recognized by name: wtmp, btmp, utmp and their rotations (wtmp.1, btmp-20240501)';
       if (ext === SECURE_IMPORT_TYPE) chip.title = 'Linux authentication logs, recognized by name: secure, auth.log and their rotations (secure-20240505, auth.log.1). A plugin that claims them, such as esxi_logs, keeps them';
@@ -2068,9 +2271,13 @@ export async function openDirectoryImportModal(state = {}) {
       for (const m of toImport) {
         const fmt = m.kind === 'plugin' ? pluginFormatFor(m.path) : null;
         if (fmt) forPlugin.push([m, fmt]);
-        // An other-text file with a delimiter set: delimited, split on it.
-        else if (m.kind === 'text' && st.textDelimiter) files.push({ ...placed(m), kind: 'csv', delimiter: st.textDelimiter, has_header: st.textHeader });
-        else files.push({ ...placed(m), kind: ['json', 'plaso', 'text', 'iis', 'kv', 'utmp', 'bodyfile', 'secure'].includes(m.kind) ? m.kind : 'csv' });
+        // An other-text file with a delimiter set: delimited, split on
+        // it, whatever its lines look like. A .txt is not one of those.
+        else if (st.textDelimiter && (m.kind === 'text' || (m.kind === 'multiline' && importKindFor(placed(m).name) === 'text'))) {
+          files.push({ ...placed(m), kind: 'csv', delimiter: st.textDelimiter, has_header: st.textHeader });
+        } else {
+          files.push({ ...placed(m), kind: ['json', 'plaso', 'text', 'iis', 'kv', 'utmp', 'bodyfile', 'secure', 'multiline'].includes(m.kind) ? m.kind : 'csv' });
+        }
       }
       const relPath = new Map(toImport.map((m) => [m.path, m.rel_path]));
       for (let i = 0; i < files.length; i += QUEUE_CHUNK) {
