@@ -5,6 +5,9 @@ search_all_sources."""
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from winnow.store import _blob_expr, _contains_clause, _trigram_match_query, TRIGRAM_MIN_LEN, q
@@ -470,33 +473,31 @@ def test_search_all_sources_caps_on_the_indexed_and_advanced_paths_too(store, wr
     assert store.search_all_sources(terms=terms)[0]["capped"] is True
 
 
-class _CountingLock:
-    """Delegates to a real lock while counting how many times it goes fully
-    unheld — i.e. how many separate units of work an operation splits into,
-    rather than how many times it re-enters an outer hold. Counts every
-    thread on purpose: the sweep spreads its per-source work across
-    threads, and each release-to-zero is a unit of work whichever thread
-    did it. What that means for the reader: `depth` is a live snapshot,
-    so assert it through _settled_unheld (below) rather than at one
-    instant — a background index build the sweep kicks off can hold the
-    lock for a moment after the sweep returns."""
+class _WatchedLock:
+    """Delegates to a real lock and notes which threads took it. By thread,
+    because the index builds a sweep starts take it on threads of their
+    own: counting how often anyone let go of it said how many commits those
+    builds had got through by the time the sweep ended, which is a fast
+    machine's 11 and was a slow Windows runner's 3, and nothing about the
+    sweep. For the same reason assert `depth` through _settled_unheld
+    (below): a build can hold the lock for a moment after the sweep
+    returns."""
 
     def __init__(self, inner):
         self._inner = inner
         self.depth = 0
-        self.released_to_zero = 0
+        self.taken_by = set()
 
     def acquire(self, *a, **kw):
         got = self._inner.acquire(*a, **kw)
         if got:
             self.depth += 1
+            self.taken_by.add(threading.current_thread())
         return got
 
     def release(self):
+        self.depth -= 1   # while it is still ours: two threads at this line lose a count
         self._inner.release()
-        self.depth -= 1
-        if self.depth == 0:
-            self.released_to_zero += 1
 
     def __enter__(self):
         self.acquire()
@@ -507,17 +508,16 @@ class _CountingLock:
         return False
 
 
-def _settled_unheld(counting, timeout=3.0):
+def _settled_unheld(lock, timeout=3.0):
     """True once nothing holds the lock — polled, because a transient
     background hold (a column-index build) can overlap the instant after
     an operation returns, while a hold the operation LEAKED never lets go."""
-    import time
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if counting.depth == 0:
+        if lock.depth == 0:
             return True
         time.sleep(0.02)
-    return counting.depth == 0
+    return lock.depth == 0
 
 
 def test_search_all_sources_does_not_hold_the_lock_across_sources(store, write_csv):
@@ -526,25 +526,23 @@ def test_search_all_sources_does_not_hold_the_lock_across_sources(store, write_c
     case whose indexes aren't built, and wrapping all of them in a single
     `with self.lock:` froze every other request for its entire duration.
 
-    Asserted structurally rather than by racing a competing thread: under
-    the old shape the lock is taken once at the top and only goes unheld at
-    the very end, so it returns to depth 0 exactly once no matter how many
-    sources there are."""
+    Asserted structurally rather than by racing a competing thread: the
+    sweep reads on the pool, so its own thread never takes the lock."""
     for i in range(4):
         store.ingest_csv(
             write_csv([["Process"]] + [["svchost.exe"]] * 200, name=f"lk{i}.csv"),
             name=f"lk{i}.csv", build_fts=False,
         )
 
-    counting = _CountingLock(store.lock)
-    store.lock = counting
+    watched = _WatchedLock(store.lock)
+    store.lock = watched
     try:
         hits = store.search_all_sources(query="svchost")
     finally:
-        store.lock = counting._inner
+        store.lock = watched._inner
     assert len(hits) == 4
-    assert _settled_unheld(counting)
-    assert counting.released_to_zero >= 4  # at least one release per source scanned
+    assert _settled_unheld(watched)
+    assert threading.current_thread() not in watched.taken_by
 
 
 # ------------------------------------------------- search-all as a background job
@@ -638,16 +636,17 @@ def test_search_all_job_does_not_hold_the_lock_across_sources(store, write_csv):
             name=f"jk{i}.csv", build_fts=False,
         )
 
-    counting = _CountingLock(store.lock)
-    store.lock = counting
+    watched = _WatchedLock(store.lock)
+    store.lock = watched
     try:
         store.start_search_all_job(query="svchost")
+        sweeping = store._search_job_thread
         job = store.wait_for_search_all_job(timeout=20)
     finally:
-        store.lock = counting._inner
+        store.lock = watched._inner
     assert len(job["hits"]) == 4
-    assert _settled_unheld(counting)
-    assert counting.released_to_zero >= 4
+    assert _settled_unheld(watched)
+    assert sweeping is not None and sweeping not in watched.taken_by
 
 
 def test_search_all_breaks_a_pasted_list_down_per_term(store, write_csv):

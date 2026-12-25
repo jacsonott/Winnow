@@ -532,11 +532,14 @@ search works or not.
 ## Things that bite
 
 - A note on the lock-scope test in `test_search.py`: it asserts *structurally*
-  (a `_CountingLock` counting how many times the lock goes fully unheld)
-  rather than by racing a competing thread, because a racing thread also
-  passes against the broken implementation — it can grab the lock in the
-  window before the sweep ever takes it. If you write another concurrency
-  test here, check it actually fails against the shape it's meant to catch.
+  (a `_WatchedLock` noting which threads took it) rather than by racing a
+  competing thread, because a racing thread also passes against the broken
+  implementation — it can grab the lock in the window before the sweep
+  ever takes it. If you write another concurrency test here, check it
+  actually fails against the shape it's meant to catch, and that it
+  watches only the thread it is about: this one used to count every
+  release, which were all the background index builds', and failed on a
+  Windows runner slow enough to get through three of them instead of four.
 
 - **A browser test that only fails on a loaded runner may be a real race
   in the app.** test_view_state.py's scroll wait timed out now and then
