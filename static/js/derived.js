@@ -730,6 +730,11 @@ export function isTimestampOp(op) {
   return op.family === 'datetime' && op.derived_kind === 'datetime';
 }
 
+/* The date_time op: one timestamp out of a date column and a time
+   column. The dialog offers it by name when the server says the column
+   it is on is one half of such a pair (POST /api/derived/date_time). */
+export const DATE_TIME_ENTRY = 'date_time';
+
 /* The side list's entries in display order: {key, label, group,
    description} plus `formats` (the timestamp ops) on the timestamp entry
    and `op` on every other. */
@@ -834,8 +839,11 @@ export function matchesDeriveSearch(entry, query) {
    named groups changes what is in the boxes and moves none of them. It
    used to be a column of rows sized to its content and centred on the
    screen, so every one of those changes resized the card and slid its
-   header up or down. */
-export async function openDerivedColumnModal(prefill, editing) {
+   header up or down.
+
+   `startOn` is the side-list entry to open on instead of Parse a
+   timestamp (the import notice about a date and a time column). */
+export async function openDerivedColumnModal(prefill, editing, startOn) {
   let ops;
   let saved;
   try {
@@ -861,7 +869,8 @@ export async function openDerivedColumnModal(prefill, editing) {
     // Which side-list entry is chosen, and — while that is the timestamp
     // entry — which format. A new column starts on the timestamp entry
     // and lets detection pick its format.
-    entry: editing ? entryOf(editing.derived_op) : (tsEntry ? TIMESTAMP_ENTRY : entries[0].key),
+    entry: editing ? entryOf(editing.derived_op)
+      : entries.some((e) => e.key === startOn) ? startOn : (tsEntry ? TIMESTAMP_ENTRY : entries[0].key),
     format: editing && entryOf(editing.derived_op) === TIMESTAMP_ENTRY ? editing.derived_op
       : (tsEntry ? tsEntry.formats[0].id : null),
     // Set once the analyst picks a format by hand; detection then
@@ -892,6 +901,7 @@ export async function openDerivedColumnModal(prefill, editing) {
     const colSelect = el('select');
     const formatSelect = el('select');
     const detectNote = el('div', 'fb-help derived-detect');
+    const pairNote = el('div', 'fb-help derived-pair');
     const descBox = el('p', 'derived-desc');
     const settingsBox = el('div', 'side-settings derived-settings');
     const previewBox = el('div', 'side-preview derived-preview');
@@ -928,6 +938,13 @@ export async function openDerivedColumnModal(prefill, editing) {
       if (op && op.family === 'decode') return `${state.column} (decoded)`;
       if (op && op.derived_kind === 'text') return `${state.column} (extract)`;
       if (op && op.id === 'row_json') return 'Row as JSON';
+      if (op && op.id === DATE_TIME_ENTRY && state.params.other_column) {
+        // Date first, whichever of the two the dialog was opened on.
+        const both = [state.column, state.params.other_column];
+        const pair = pairs.get(state.column);
+        if (pair && pair.half === 'time' && pair.other_column === both[1]) both.reverse();
+        return both.join(' + ');
+      }
       if (op && op.derived_kind === 'combine') return `${state.column} (combined)`;
       return `${state.column} (parsed)`;
     }
@@ -992,8 +1009,11 @@ export async function openDerivedColumnModal(prefill, editing) {
           }
         } else if (spec.type === 'column') {
           input = el('select');
+          // The other half of a pair: never the parse column itself, and
+          // nothing picked for the analyst that isn't one (pairs).
+          if (spec.pair) input.append(new Option('Pick a column…', ''));
           for (const c of S.columns) {
-            if (c.name === state.name) continue;
+            if (c.name === state.name || (spec.pair && c.name === state.column)) continue;
             const o = el('option', null, c.name);
             o.value = c.name;
             input.append(o);
@@ -1059,6 +1079,7 @@ export async function openDerivedColumnModal(prefill, editing) {
         } else {
           input = el('input');
           if (spec.type === 'int') input.type = 'number';
+          if (spec.verbatim) input.classList.add('derived-verbatim');
           input.placeholder = spec.placeholder || (spec.type === 'offset' ? '+00:00' : '');
           if (op.id === 'custom_pattern' && spec.name === 'pattern') {
             // Wide, in the grid's monospace, with the letter key on a line
@@ -1071,13 +1092,17 @@ export async function openDerivedColumnModal(prefill, editing) {
         }
         input.dataset.param = spec.name;
         const existing = state.params[spec.name];
-        if (existing != null && existing !== '') input.value = existing;
+        if (existing != null && (existing !== '' || spec.verbatim)) input.value = existing;
         else if (spec.default != null) input.value = spec.default;
         else if (spec.type === 'int' && spec.name === 'base_year') input.value = new Date().getFullYear();
         else if (spec.type === 'lookup_source' && input.options.length) input.value = input.options[0].value;
         state.params[spec.name] = input.value;
-        input.oninput = () => { state.params[spec.name] = input.value; refreshBoth(); };
-        input.onchange = () => { state.params[spec.name] = input.value; refreshBoth(); };
+        input.oninput = () => {
+          state.params[spec.name] = input.value;
+          if (spec.pair) suggestName();
+          refreshBoth();
+        };
+        input.onchange = input.oninput;
         row.append(input);
         if (spec.help) row.append(el('span', 'fb-help derived-param-help', spec.help));
         paramBox.append(row);
@@ -1167,7 +1192,7 @@ export async function openDerivedColumnModal(prefill, editing) {
       settingsBox.replaceChildren();
       if (state.entry === TIMESTAMP_ENTRY) {
         formatSelect.value = state.format;
-        settingsBox.append(formatRow, detectNote);
+        settingsBox.append(formatRow, detectNote, pairNote);
       }
       const op = currentOp();
       descBox.textContent = op ? op.description : '';
@@ -1365,7 +1390,11 @@ export async function openDerivedColumnModal(prefill, editing) {
       const table = el('div', 'derived-preview-rows-list');
       for (const row of res.preview) {
         const r = el('div', 'derived-preview-row');
-        r.append(el('span', 'derived-in', String(row.input == null ? '' : row.input)));
+        // An op whose answer needs every value it read sends them all.
+        const read = (row.inputs || [row.input]).map((v) => (v == null ? '' : String(v)));
+        const from = el('span', 'derived-in' + (row.inputs ? ' several' : ''), read.join(' + '));
+        from.title = from.textContent;
+        r.append(from);
         r.append(el('span', 'derived-arrow', '→'));
         r.append(el('span', 'derived-out' + (row.output == null ? ' bad' : ''),
                     row.output == null ? "can't parse" : row.output));
@@ -1423,6 +1452,37 @@ export async function openDerivedColumnModal(prefill, editing) {
       }
       return detected.get(column);
     }
+    /* The column with the other half, when this one holds only dates or
+       only times of day: {half, other_column, date_order}, or null.
+       Asked beside the format and kept per column as that is; `pairs`
+       holds the answers that are in. */
+    const pairs = new Map();
+    const pairAsked = new Map();
+    function pairFor(column) {
+      if (!pairAsked.has(column)) {
+        pairAsked.set(column, post('/api/derived/date_time', { source_id: S.sourceId, column })
+          .catch(() => null)
+          .then((got) => { pairs.set(column, got); return got; }));
+      }
+      return pairAsked.get(column);
+    }
+    /* The pair's settings, when that is what is being made. */
+    function applyPair() {
+      const got = pairs.get(state.column);
+      if (state.entry !== DATE_TIME_ENTRY || !got) return;
+      Object.assign(state.params, { other_column: got.other_column, date_order: got.date_order });
+    }
+    function paintPairNote() {
+      pairNote.replaceChildren();
+      const got = pairs.get(state.column);
+      if (!got) return;
+      const [date, time] = got.half === 'date' ? [state.column, got.other_column] : [got.other_column, state.column];
+      const go = el('button', 'btn ghost derived-pair-go', 'Combine them into one timestamp');
+      go.type = 'button';
+      go.onclick = () => setEntry(DATE_TIME_ENTRY);
+      pairNote.append(el('span', null, `“${date}” holds dates and “${time}” holds times of day.`), go);
+    }
+
     function applyDetection() {
       if (state.entry !== TIMESTAMP_ENTRY || state.formatTouched || rankedFor !== state.column || !ranked.length) return;
       const best = ranked[0];
@@ -1439,19 +1499,23 @@ export async function openDerivedColumnModal(prefill, editing) {
       const seq = ++detectSeq;
       delete body.dataset.detected;
       detectNote.textContent = 'Detecting format…';
+      paintPairNote();
       const waitForFormat = state.entry === TIMESTAMP_ENTRY;
-      if (waitForFormat) {
-        // The preview would otherwise answer for whatever format was
-        // showing, then again for the detected one.
+      if (waitForFormat || state.entry === DATE_TIME_ENTRY) {
+        // The preview would otherwise answer for whatever format (or
+        // second column) was showing, then again for the detected one.
         previewBusy(true);
+        // A new parse column has another half of its own.
+        if (!waitForFormat) { delete state.params.other_column; delete state.params.date_order; }
       } else {
         buildParams();
         refreshBoth();
       }
-      const got = await detectFor(name);
+      const [got] = await Promise.all([detectFor(name), pairFor(name)]);
       if (seq !== detectSeq) return;
       ranked = got;
       rankedFor = name;
+      paintPairNote();
       if (ranked.length) {
         const best = ranked[0];
         detectNote.textContent =
@@ -1460,6 +1524,13 @@ export async function openDerivedColumnModal(prefill, editing) {
         detectNote.textContent = 'No format detected — pick one to see what it produces.';
       }
       body.dataset.detected = detectNote.textContent;
+      if (state.entry === DATE_TIME_ENTRY) {
+        if (!state.params.other_column) applyPair();   // unless one was picked while this was on its way
+        suggestName();
+        renderSettings();
+        refreshBoth();
+        return;
+      }
       // Shown, not applied: another entry is chosen, or the analyst picked
       // a format while this was on its way — and either already refreshed
       // the preview for what they chose.
@@ -1484,6 +1555,7 @@ export async function openDerivedColumnModal(prefill, editing) {
         applyDetection();
         if (!Object.keys(state.params).length) state.params = formatParams(state.format);
       }
+      applyPair();
       suggestName();
       side.sync();
       renderSettings();
@@ -1644,7 +1716,8 @@ export async function openDerivedColumnModal(prefill, editing) {
    can't already read (an epoch, a syslog line), say so once. A toast with
    an action rather than a modal: the analyst asked to import a file, not
    to be interrupted — and a column that isn't converted still shows and
-   searches exactly as before. */
+   searches exactly as before. The same for a date column beside a time
+   column, which the notice offers to combine. */
 /* Source ids restart per case, so this has to be cleared with one —
    otherwise case B's source 1 never gets its "looks like an epoch
    timestamp" offer because case A's source 1 already consumed it. */
@@ -1663,12 +1736,15 @@ export async function offerTimestampColumns(sourceId) {
   const s = suggestions[0];
   const src = (S.sources || []).find((x) => x.id === sourceId);
   const more = suggestions.length > 1 ? ` (and ${suggestions.length - 1} more)` : '';
+  const where = src ? src.name : 'the new table';
+  const pair = s.op_id === DATE_TIME_ENTRY;
   toastAction(
-    `"${s.column}" in ${src ? src.name : 'the new table'} looks like ${s.label}${more}`,
-    'Add datetime column',
+    pair ? `"${s.column}" and "${s.other_column}" in ${where} are a date and its time${more}`
+      : `"${s.column}" in ${where} looks like ${s.label}${more}`,
+    pair ? 'Combine into a timestamp' : 'Add datetime column',
     async () => {
       if (S.sourceId !== sourceId) await openSource(sourceId);
-      openDerivedColumnModal(s.column);
+      openDerivedColumnModal(s.column, null, pair ? DATE_TIME_ENTRY : undefined);
     });
 }
 

@@ -1,9 +1,10 @@
 # Derived columns
 
 A new column computed from one the table already has: a sortable time from
-an epoch or a FILETIME, a field out of a JSON or XML document, a regex
-capture, a URL or base64 decode, the first non-empty of several columns,
-or a value looked up in another table. The original column is never
+an epoch, a FILETIME or a date and a time in two columns, a field out of
+a JSON or XML document, a regex capture, a URL or base64 decode, several
+columns joined or the first non-empty of them, or a value looked up in
+another table. The original column is never
 changed, and neither is the evidence file.
 
 ![Right-clicking the Payload header, choosing JSON field, typing the path to SubjectUserName and adding it as a column that fills in beside Payload](../media/feature-derived-columns.gif)

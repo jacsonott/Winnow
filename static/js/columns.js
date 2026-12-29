@@ -509,7 +509,8 @@ export function renderHead() {
       const mark = el('span', 'hcell-derived', 'ƒ');
       const dstatus = colMetaEntry.derived_status;
       const pattern = colMetaEntry.derived_op === 'custom_pattern' && (colMetaEntry.derived_params || {}).pattern;
-      mark.title = `Derived from "${colMetaEntry.derived_from}" — ${opLabel(colMetaEntry.derived_op)}`
+      const half = colMetaEntry.derived_op === 'date_time' && (colMetaEntry.derived_params || {}).other_column;
+      mark.title = `Derived from "${colMetaEntry.derived_from}"${half ? ` and "${half}"` : ''} — ${opLabel(colMetaEntry.derived_op)}`
         + (pattern ? ` ${pattern}` : '')
         + (dstatus === 'building' ? ' (building…)' : '')
         + (dstatus === 'partial' ? ' (incomplete — re-derive to finish)' : '')

@@ -62,6 +62,11 @@ MONTHS = {
 MONTH_NAME = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?"
               r"|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
 
+# A weekday name, abbreviated or in full, read and dropped — the date
+# already says which day it was.
+WEEKDAY_NAME = (r"(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?"
+                r"|fri(?:day)?|sat(?:urday)?|sun(?:day)?)")
+
 # The ordinal suffix a day of the month may be written with, "Jul 28th
 # 2026", for patterns compiled case-insensitively; optional. Which suffix
 # goes with which number is not checked: "21th" still names the 21st, and
@@ -418,6 +423,11 @@ def validate_params(op_id: str, params: dict | None) -> dict:
     for spec in op["params"]:
         name = spec["name"]
         val = params.get(name)
+        if spec.get("verbatim") and val is not None:
+            # Text whose spaces are the point (combine_columns' separator):
+            # kept as typed, and empty is a value, not a missing one.
+            out[name] = str(val)
+            continue
         if val is None or (isinstance(val, str) and not val.strip()):
             if spec.get("required"):
                 raise ValueError(f"Operation {op['label']!r} needs the {spec.get('label', name)!r} parameter")
@@ -554,6 +564,7 @@ def list_ops() -> list[dict]:
             "value_type": op["value_type"],
             "derived_kind": op.get("derived_kind", "datetime"),
             "family": op["family"],
+            "preview_inputs": bool(op.get("preview_inputs")),
         })
     return out
 
@@ -1391,6 +1402,231 @@ register_op({
 })
 
 
+# ------------------------------------------- a date and a time in two columns
+#
+# Plenty of logs keep them apart (Windows DHCP server and
+# WindowsUpdate.log, SQL Agent's run_date/run_time, most spreadsheets), and
+# neither half is a timestamp. Joining the two as text and parsing the
+# result with the formats above is not enough: a spreadsheet's date column
+# arrives as "2024-01-05 00:00:00" and its time column as "1899-12-30
+# 13:22:01", so the joined text starts with a complete timestamp that reads
+# as midnight, and ISO dates beside "01:22:01 PM" read as one in the
+# morning. So each half is read for what it is, and a value that is not
+# clearly that half is not read at all.
+#
+# The two shapes never overlap: a time of day has a colon or is five or six
+# bare digits, a date has neither (a midnight after it is dropped). That is
+# what lets the op take its columns in either order.
+
+DATE_ORDERS = ["auto", "month first", "day first"]
+
+# Longer than any date or time of day; a cell past it is something else.
+_HALF_MAX = 64
+
+_DATE_YEAR_FIRST_RE = re.compile(r"^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})$")
+_DATE_COMPACT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+_DATE_NUMERIC_RE = re.compile(r"^(\d{1,2})([-/.])(\d{1,2})\2(\d{4}|\d{2})$")
+_DATE_NAMED_RE = re.compile(
+    r"^(?:" + WEEKDAY_NAME + r"\.?,?\s+)?"
+    r"(?:(\d{1,2})" + ORDINAL + r"[\s\-/.]*(" + MONTH_NAME + r")\.?[\s\-/,.]*"
+    r"|(" + MONTH_NAME + r")\.?[\s\-/.]*(\d{1,2})" + ORDINAL + r"[\s\-/,.]+)"
+    r"(\d{4}|\d{2})$", re.IGNORECASE)
+# The midnight a date-only column picks up on its way through a
+# spreadsheet, a database or .NET. "12:00:00" alone is noon, so the
+# 12-hour spelling needs its AM.
+_MIDNIGHT_RE = re.compile(
+    DATE_TIME_SEP + r"(?:0?0:00(?::00(?:[.,]0+)?)?|12:00(?::00(?:[.,]0+)?)?\s*[Aa]\.?[Mm]\.?)"
+    r"\s*(?:Z|UTC|GMT|[+-]00:?00)?$")
+# The date a time-only column picks up the same way: Excel's and Access's
+# day zero, SQL Server's, Unix's and .NET's.
+_NO_DATE = frozenset(((1899, 12, 30), (1899, 12, 31), (1900, 1, 0), (1900, 1, 1), (1970, 1, 1), (1, 1, 1)))
+# ":123" after the seconds is a fraction too (WindowsUpdate.log).
+_CLOCK_RE = re.compile(r"(?<![\d:.])(\d{1,2}):(\d{2})(?::(\d{2})(?:[.,](\d+)|:(\d{3}))?)?(?![:\d])"
+                       r"\s*(?:" + MERIDIEM + r")?")
+_CLOCK_COMPACT_RE = re.compile(r"^\d{5,6}$")
+
+
+def _full_year(text: str) -> int:
+    """Two digits widened as _parse_rfc2822 and a custom pattern's yy
+    widen them: 50-99 are 19xx, 00-49 are 20xx."""
+    y = int(text)
+    return y if len(text) == 4 else y + (1900 if y >= 50 else 2000)
+
+
+def read_date(text: str, order: str = "auto") -> tuple[int, int, int] | None:
+    """(year, month, day) of a value that is a date and nothing else, or
+    None. Not checked against the calendar: the caller's datetime() does
+    that.
+
+    `order` settles a date written all in numbers with the year last. On
+    "auto" it is what the rest of Winnow reads: slashes month first,
+    dashes day first (DMY_DATE), and dots day first, which is how
+    everywhere that writes them does. Two-digit years with dashes are not
+    read on "auto": "24-01-05" is as likely the 5th of January 2024 as the
+    24th of January 2005."""
+    s = text.strip()
+    return _read_date(s, order) if s and len(s) <= _HALF_MAX else None
+
+
+@functools.lru_cache(maxsize=4096)
+def _read_date(s: str, order: str) -> tuple[int, int, int] | None:
+    # Cached: a log's date column says the same day for thousands of rows.
+    # Behind read_date's length check, so no huge cell is kept as a key.
+    s = _MIDNIGHT_RE.sub("", s)
+    m = _DATE_YEAR_FIRST_RE.match(s)
+    if m:
+        return int(m.group(1)), int(m.group(3)), int(m.group(4))
+    m = _DATE_COMPACT_RE.match(s)
+    if m:
+        y, mo, d = (int(g) for g in m.groups())
+        # Bare digits are held to the numeric formats' window.
+        return (y, mo, d) if PLAUSIBLE_MIN_YEAR <= y <= PLAUSIBLE_MAX_YEAR else None
+    m = _DATE_NUMERIC_RE.match(s)
+    if m:
+        a, sep, b, year = m.groups()
+        if order == "auto":
+            if sep == "-" and len(year) == 2:
+                return None
+            month_first = sep == "/"
+        else:
+            month_first = order == "month first"
+        mo, d = (a, b) if month_first else (b, a)
+        return _full_year(year), int(mo), int(d)
+    m = _DATE_NAMED_RE.match(s)
+    if m:
+        d1, name1, name2, d2, year = m.groups()
+        return _full_year(year), MONTHS[(name1 or name2)[:3].lower()], int(d1 or d2)
+    return None
+
+
+def read_clock(text: str, order: str = "auto") -> tuple[tuple[int, int, int, int], bool, str] | None:
+    """((hour, minute, second, microsecond), whether it had a fraction,
+    the zone written after it) of a value that is a time of day and
+    nothing else, or None.
+
+    Five or six bare digits are HHMMSS (SQL Agent's run_time is an
+    integer, so 09:22:01 is 92201). Four are not read: "1322" is 13:22 in
+    one tool's output and 00:13:22 in another's. Text after the time that
+    is not a zone means the value is more than a time of day."""
+    s = text.strip()
+    if not s or len(s) > _HALF_MAX:
+        return None
+    if _CLOCK_COMPACT_RE.match(s):
+        s = s.zfill(6)
+        return (int(s[:2]), int(s[2:4]), int(s[4:]), 0), False, ""
+    m = _CLOCK_RE.search(s)
+    if not m:
+        return None
+    before = re.sub(r"[\s,@Tt]+$", "", s[:m.start()])
+    if before and read_date(before, order) not in _NO_DATE:
+        return None
+    rest = s[m.end():].strip()
+    if rest and not _trailing_zone(rest)[0]:
+        return None
+    h, mi, sec, frac, millis, ampm = m.groups()
+    frac = frac or millis
+    return ((hour24(int(h), ampm), int(mi), int(sec or 0), int(frac[:6].ljust(6, "0")) if frac else 0),
+            bool(frac), rest)
+
+
+def _parse_date_time(first: Any, second: Any, params: dict) -> str | None:
+    if first is None or second is None:
+        return None
+    a, b = str(first), str(second)
+    order = params.get("date_order") or "auto"
+    for date_text, clock_text in ((a, b), (b, a)):
+        date = read_date(date_text, order)
+        clock = read_clock(clock_text, order) if date else None
+        if clock is None:
+            continue
+        (h, mi, sec, micro), fraction, zone = clock
+        try:
+            dt = datetime(*date, h, mi, sec, micro)
+        except ValueError:
+            return None   # 31 April, or 25 for a month: the other order's date
+        return _fmt(_zoned(dt, zone, params), subsecond=fraction)
+    return None
+
+
+register_op({
+    "id": "date_time",
+    "label": "Date and time columns",
+    "description": "One timestamp from two columns, the date in one and the time of day in the other. "
+                   "Either can be the column above.",
+    "params": [
+        {"name": "other_column", "label": "Combine with", "type": "column", "required": True, "pair": True,
+         "help": "The column holding the other half."},
+        {"name": "date_order", "label": "Date order", "type": "select", "options": DATE_ORDERS, "default": "auto",
+         "help": "For dates all in numbers. auto reads slashes month first, dashes and dots day first."},
+        _UTC_OFFSET_PARAM,
+    ],
+    "value_type": "datetime",
+    "derived_kind": "datetime",
+    # Listed under Combine as an entry of its own, not among Parse a
+    # timestamp's formats, which each read one column.
+    "family": "combine",
+    "hidden_from_detect": True,
+    "preview_inputs": True,
+    "parse": None,
+    "parse_pair": _parse_date_time,
+})
+
+
+def _is_calendar_date(date: tuple[int, int, int] | None) -> bool:
+    if date is None:
+        return False
+    try:
+        datetime(*date)
+    except ValueError:
+        return False
+    return True
+
+
+# How many of a column's sampled values have to be one half for the column
+# to be offered as that half.
+HALF_MIN_RATE = 0.9
+
+
+def timestamp_half(values: Iterable, name: str = "") -> str | None:
+    """Which half of a timestamp a column holds: "date" when nearly all
+    its values are dates with no time of day, "time" when they are times
+    of day with no date, else None. For offering the date_time op.
+
+    A column of five or six bare digits only counts as times when its name
+    says time: 100000 to 100059 are all valid HHMMSS, and are a record
+    number."""
+    vals = [str(v) for v in values if v is not None and str(v).strip()]
+    digits_ok = "time" in name.lower()
+
+    def is_date(v: str) -> bool:
+        return any(_is_calendar_date(read_date(v, o)) for o in DATE_ORDERS)
+
+    def is_clock(v: str) -> bool:
+        clock = read_clock(v) if digits_ok or ":" in v else None
+        return clock is not None and clock[0][0] < 24 and clock[0][1] < 60 and clock[0][2] < 60
+
+    def mostly(test: Callable) -> bool:
+        # Stops as soon as too many have missed: this is asked of every
+        # column of every import, and most are neither.
+        spare = len(vals) - math.ceil(len(vals) * HALF_MIN_RATE)
+        for v in vals:
+            if not test(v):
+                spare -= 1
+                if spare < 0:
+                    return False
+        return bool(vals)
+
+    return "date" if mostly(is_date) else "time" if mostly(is_clock) else None
+
+
+def guess_date_order(values: Iterable) -> str:
+    """The date_order that reads the most of these dates, "auto" on a tie:
+    25/12/2024 anywhere in the sample settles a column of slashed dates as
+    day first."""
+    vals = [str(v) for v in values if v is not None and str(v).strip()]
+    return max(DATE_ORDERS, key=lambda o: sum(1 for v in vals if _is_calendar_date(read_date(v, o))))
+
+
 # ----------------------------------------------------------- custom patterns
 #
 # The analyst's own layout, for timestamps none of the formats above read.
@@ -1422,11 +1658,6 @@ PATTERN_MAX_LEN = 200
 class PatternError(ValueError):
     """A pattern that does not compile; the message is for the analyst."""
 
-
-# A weekday name, abbreviated or in full, read and dropped — the date
-# already says which day it was.
-WEEKDAY_NAME = (r"(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?"
-                r"|fri(?:day)?|sat(?:urday)?|sun(?:day)?)")
 
 # A zone where the pattern puts one: Z, UTC, GMT, UT, or an offset
 # (+05:00, +0500, +05, GMT+2, with U+2212 as a minus).
