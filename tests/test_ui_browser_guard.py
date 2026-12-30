@@ -1,5 +1,5 @@
 """The browser suite's skip-or-fail switch, and the CI settings that
-depend on it.
+depend on it; and the features it launches Chromium without.
 
 tests/ui skips when Playwright or Chromium is missing, which is right on an
 analyst's machine and wrong in CI: there the required `browser` check
@@ -12,15 +12,19 @@ quietly failed."""
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from chromium_args import LAUNCH_ARGS, PLAYWRIGHT_DISABLED
+
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = "tests/ui/test_skin_tokens.py::test_the_picker_offers_more_than_one_style"
 
+playwright = pytest.importorskip("playwright")
 pytest.importorskip("playwright.sync_api")
 
 
@@ -53,3 +57,18 @@ def test_ci_requires_the_browser_and_bounds_every_job():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert 'WINNOW_UI_REQUIRE_BROWSER: "1"' in ci
     assert ci.count("runs-on:") == ci.count("timeout-minutes:")
+
+
+def test_the_browser_keeps_playwrights_own_disabled_features():
+    """Chromium reads only the last --disable-features, so the one tests/ui
+    passes replaces Playwright's: it has to be Playwright's list plus ours.
+    Read out of the installed driver, so moving the Playwright pin fails
+    here until the copy in chromium_args.py is updated or no longer needed."""
+    bundle = Path(playwright.__file__).parent / "driver" / "package" / "lib" / "coreBundle.js"
+    listed = re.search(r"disabledFeatures = \[(.*?)\]\.filter", bundle.read_text(encoding="utf-8"), re.S)
+    assert listed, "Playwright's disabledFeatures list has moved; see tests/chromium_args.py"
+    theirs = re.findall(r'^\s*"(\w+)",?$', listed[1], re.M)
+    assert "TcpPortRandomizationWin" not in theirs, \
+        "this Playwright turns TcpPortRandomizationWin off itself: delete tests/chromium_args.py and its uses"
+    assert PLAYWRIGHT_DISABLED == theirs
+    assert LAUNCH_ARGS == ["--disable-features=" + ",".join([*theirs, "TcpPortRandomizationWin"])]

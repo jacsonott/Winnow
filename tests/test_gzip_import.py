@@ -406,10 +406,15 @@ def test_a_cancel_during_decompression_cancels_the_job(store, tmp_path, monkeypa
     assert gunzip_tmpdirs() == []
 
 
-def test_the_jobs_panel_sees_a_decompressing_phase(store, tmp_path):
+def test_the_jobs_panel_sees_a_decompressing_phase(store, tmp_path, monkeypatch):
     path = gz(tmp_path, "events.csv.gz", "a,b\n" + "1,2\n" * 100)
-    job = store.start_ingest_job("csv", str(path), name="events.csv.gz")
+    # Held in the queue: given a slot, the job's thread can be decompressing
+    # before start_ingest_job has taken the snapshot it returns.
+    with monkeypatch.context() as m:
+        m.setattr(store, "MAX_CONCURRENT_INGESTS", 0)
+        job = store.start_ingest_job("csv", str(path), name="events.csv.gz")
     assert job["decompressing"] is False          # queued: nothing has started
+    store._start_waiting_jobs()
     done = store.wait_for_ingest_job(job["job_id"], timeout=60)
     assert done["status"] == "done"
     assert done["decompressing"] is False         # and it is over by the end

@@ -739,6 +739,24 @@ search works or not.
   found it. A Playwright upgrade is a browser upgrade: make it in a PR
   of its own, so a failure like this is that PR's and not whatever else
   happened to run CI that day.
+- **Chromium on Windows can lose a request to nothing at all.** On
+  Windows 11 22H2, Server 2025 and later it picks a random local port for
+  each connection (its `TcpPortRandomizationWin` feature), and now and
+  then one fails with `net::ERR_NO_BUFFER_SPACE`. One lost module is a
+  blank page. The nightly's Windows job failed 4 of 37 times from
+  2026-11-25 to 12-27 (#580), a different test each time and always while
+  opening its page, once an hour after the same shard passed on the same
+  commit. One of the four logs names the error; the other three say only
+  that no row appeared, which is what losing a module looks like.
+  tests/chromium_args.py turns the feature off. Playwright
+  1.65 and later do it themselves, so that file goes when the pin above
+  moves, and tests/test_ui_browser_guard.py fails until it does.
+- **`__exit__` doesn't run for a `with` whose `__enter__` raised.**
+  `OwnPage` opens the page in `__enter__` and saved its trace in
+  `__exit__`, so the failures above, all of them pages that never opened,
+  uploaded no trace and said only "waiting for .row". It now closes
+  itself on the way out of a failed open, keeps the trace, and prints the
+  requests that failed into the report (tests/ui/test_own_page.py).
 
 - **The clipboard on Windows reads back with CRLF line ends.** The app
   writes `\n`; Chromium on Windows stores clipboard text with `\r\n`, and
@@ -804,3 +822,10 @@ search works or not.
   A test about what a timed window *includes* drives a fake
   `time.perf_counter` instead (test_bench_harness.py's hooks test), and
   one that has to wait for real bounds the wait from below only.
+- **A job can be under way before `start_ingest_job` returns.** It
+  starts the job's thread and then takes the snapshot it returns, so
+  "queued: nothing has started" is a guess about which thread ran first.
+  test_gzip_import.py's jobs-panel test asserted it and failed on the
+  nightly's macOS runner (2026-12-20 and 12-23). To look at a queued job,
+  hold it there: `MAX_CONCURRENT_INGESTS` at 0 on the store, then
+  `_start_waiting_jobs()` to let it go.
