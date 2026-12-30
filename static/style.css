@@ -3464,6 +3464,7 @@ select.select-search-open { border-color: var(--accent); }
 
 .derived-preview-row { display: flex; align-items: baseline; gap: 8px; font-family: var(--mono); font-size: 11px; }
 .derived-in { flex: 0 1 auto; max-width: 45%; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.derived-in.several { max-width: 65%; }   /* "date + time": both have to be readable */
 .derived-arrow { flex: 0 0 auto; color: var(--text-dim); }
 .derived-out { flex: 1 1 auto; min-width: 0; }
 .derived-out.bad, .fb-help.bad { color: var(--danger, #c0392b); }
@@ -3475,6 +3476,9 @@ select.select-search-open { border-color: var(--accent); }
 .derived-pattern-line { display: flex; align-items: center; gap: 10px; margin: -2px 0 8px 160px; min-height: 26px; }
 .derived-pattern-example { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; }
 .derived-save-format { flex: 0 0 auto; }
+/* Text kept exactly as typed, spaces included (Combine columns'
+   separator): narrow and monospace, so one space reads as one. */
+.derived-param input.derived-verbatim { flex-basis: 70px; min-width: 0; font-family: var(--mono); }
 
 /* Settings → Timestamps → Parsing formats (buildParseFormatsEditor). */
 .tsf-list { margin: 6px 0 10px; border: var(--border-w) solid var(--line); border-radius: var(--radius-sm); }
@@ -3596,6 +3600,10 @@ select.select-search-open { border-color: var(--accent); }
 .derived-settings .derived-params { margin: 0 0 6px; }
 .derived-preview { height: 168px; }
 .derived-detect { margin: -4px 0 8px 160px; }
+/* "Date holds dates and Time holds times of day", and the way to one
+   timestamp from the two. */
+.derived-pair { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0 0 8px 160px; }
+.derived-pair:empty { display: none; }
 .derived-desc { margin: 0 0 6px; font-size: 12px; line-height: 1.45; color: var(--dim); }
 /* While a regex's named groups stand in for the one column, the field
    keeps its room (hidden, not removed) and a line over it says why. */

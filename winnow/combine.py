@@ -6,10 +6,14 @@ materialisation, sidecar and lifecycle whatever produced it. Stdlib only;
 imports timeparse and nothing else from the app. store.py imports this
 module for the registration side effect.
 
-The first of these is coalesce — "the first of these columns that has
-anything in it". Tool output is full of the same fact under three names
-(SubjectUserName / TargetUserName / User; SourceIp / IpAddress / Client),
-and a filter or a group-by wants one column, not three.
+Coalesce is "the first of these columns that has anything in it". Tool
+output is full of the same fact under three names (SubjectUserName /
+TargetUserName / User; SourceIp / IpAddress / Client), and a filter or a
+group-by wants one column, not three. combine_columns is the opposite
+case, one fact split over several columns (Domain and User, address and
+port), joined as text. A date and a time in two columns are a fact split
+the same way, but what they make is a timestamp, so that op (date_time)
+is in timeparse.py with the readers it needs.
 """
 
 from __future__ import annotations
@@ -19,6 +23,54 @@ import re
 
 from .timeparse import canonical_timestamp, register_op
 
+
+# ------------------------------------------------------- columns as one text
+
+def _combine(values: list, params: dict, state: dict) -> str | None:
+    """The row's values in order with the separator between them, each as
+    stored. With skip_empty a blank one takes its separator with it, so a
+    row with no domain reads "jdoe" and not "\\jdoe"; without it every
+    column keeps its place. All blank is NULL: a row with nothing to
+    combine, not a value made of separators."""
+    texts = ["" if v is None else str(v) for v in values]
+    if not any(t.strip() for t in texts):
+        return None
+    if params.get("skip_empty", True):
+        texts = [t for t in texts if t.strip()]
+    return params.get("separator", " ").join(texts)
+
+
+register_op({
+    "id": "combine_columns",
+    "label": "Combine columns",
+    "description": "This column and the listed ones as one piece of text, in order: a domain and a user name, "
+                   "an address and a port. For a date and a time, Date and time columns makes a timestamp.",
+    "params": [
+        {
+            "name": "extra_columns", "label": "Then add", "type": "columns", "required": True, "any_type": True,
+            "help": "Added after the column above, in this order.",
+        },
+        {
+            "name": "separator", "label": "Separator", "type": "text", "default": " ", "verbatim": True,
+            "placeholder": "nothing",
+            "help": "Goes between the values, exactly as typed. A space to start with; empty for nothing.",
+        },
+        {
+            "name": "skip_empty", "label": "Skip empty cells", "type": "bool", "default": True,
+            "help": "Leave a blank cell and its separator out.",
+        },
+    ],
+    "value_type": "text",
+    "family": "combine",
+    "derived_kind": "combine",
+    "hidden_from_detect": True,
+    "preview_inputs": True,
+    "parse": None,
+    "parse_multi": _combine,
+})
+
+
+# ------------------------------------------------------- first non-empty value
 
 def _all_timestamps(state: dict) -> bool:
     """Whether every listed column the table has is a datetime column.

@@ -61,7 +61,7 @@ def test_every_kind_of_column_is_one_click_away(page, format_detected, derive_pi
     assert rail[0][1] == ["Parse a timestamp", "Duration between two columns"], rail
     assert rail[1][1] == ["JSON field", "XML field", "Regex capture"], rail
     assert rail[2][1] == ["URL decode", "Base64 decode"], rail
-    assert rail[3][1] == ["First non-empty value", "Row as JSON"], rail
+    assert rail[3][1] == ["Date and time columns", "Combine columns", "First non-empty value", "Row as JSON"], rail
     assert rail[4][1] == ["Look up from another table"], rail
     # A new column starts on parsing a timestamp, and its Format list
     # holds the formats and nothing else.

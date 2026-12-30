@@ -11773,13 +11773,111 @@ class Store:
             out.append({**r, "preview": self._preview_rows(samples[:10], r["op_id"], r["params"])})
         return out
 
+    def _spread_rows(self, source_id: int, columns: list[str], n: int = 100) -> list[tuple]:
+        """About n rows of these columns, spread evenly over the table
+        rather than taken from its head: the first lines of a log are
+        often one day's, and whether 05/01/2024 is May or January is only
+        said by a row with a 25 in it. Read by rid, so it costs n seeks
+        whatever the table's size. On a merge every member gives an equal
+        share, a column it lacks read as empty (_input_ref)."""
+        if source_id < 0:
+            members = [m["src"] for m in self._resolve_members(source_id)]
+        else:
+            members = [self._source_lite(source_id)]
+        per = max(1, n // max(1, len(members)))
+        out: list[tuple] = []
+        with self._reader() as ro:
+            for src in members:
+                total = src["row_count"] or 0
+                rids = sorted({1 + i * total // per for i in range(per)}) if total else []
+                if not rids:
+                    continue
+                sel = ", ".join(self._input_ref(src, c) for c in columns)
+                out.extend(tuple(r) for r in ro.execute(
+                    f"SELECT {sel} FROM {self._from_clause(src)} "
+                    f"WHERE rid IN ({','.join(map(str, rids))}) ORDER BY rid"))
+        return out
+
+    def suggest_date_time(self, source_id: int, column: str) -> dict | None:
+        """The date_time derive to offer for `column`: when it holds only
+        dates, the column holding the times of day that go with them, and
+        the other way round. {"half", "other_column", "date_order",
+        "confidence"}, or None when it is neither, or nothing in the table
+        is its other half.
+
+        Several can be ("Created Date", "Created Time", "Modified Date",
+        …): the one whose name differs only in the date/time word is taken
+        first, then the nearest, the one after before the one before."""
+        src = self._source_lite(source_id)
+        if self._find_column(src, column) is None:
+            raise KeyError(column)
+        cols = [c["name"] for c in src["columns"] if not c.get("source_column")
+                and (not c.get("derived") or c.get("derived_status") == "ready")]
+        return self._pair_date_time(cols, self._spread_rows(source_id, cols), column)
+
+    @staticmethod
+    def _pair_date_time(cols: list[str], rows: list[tuple], column: str) -> dict | None:
+        """suggest_date_time over rows already read."""
+        at = next((i for i, c in enumerate(cols) if c.lower() == column.lower()), None)
+        if at is None:
+            return None
+        half = timeparse.timestamp_half([r[at] for r in rows], cols[at])
+        if half is None:
+            return None
+        want = "time" if half == "date" else "date"
+
+        def stem(name: str) -> str:
+            return re.sub(r"date|time|day|[^a-z0-9]", "", name.lower())
+
+        others = sorted((i for i in range(len(cols)) if i != at),
+                        key=lambda i: (stem(cols[i]) != stem(cols[at]), abs(i - at), i < at))
+        op = timeparse.OPERATIONS["date_time"]
+        for i in others:
+            if timeparse.timestamp_half([r[i] for r in rows], cols[i]) != want:
+                continue
+            pairs = [(r[at], r[i]) for r in rows
+                     if all(v is not None and str(v).strip() for v in (r[at], r[i]))]
+            order = timeparse.guess_date_order(p[0 if half == "date" else 1] for p in pairs)
+            read = sum(1 for p in pairs
+                       if timeparse.parse_multi_or_none(op, list(p), {"date_order": order}, {}) is not None)
+            if pairs and read >= timeparse.HALF_MIN_RATE * len(pairs):
+                return {"half": half, "other_column": cols[i], "date_order": order,
+                        "confidence": read / len(pairs)}
+        return None
+
+    def _suggest_import_pair(self, src: dict, defs: list[dict]) -> dict | None:
+        """The date column and time column of a table just imported, as a
+        suggestion, when it has no complete timestamp of its own: a reader
+        that already joined them (IIS, key=value logs) kept both halves
+        beside the result. Nor when the analyst has already combined
+        something here."""
+        if any(d["op_id"] == "date_time" for d in defs):
+            return None
+        base = self._base_cols(src)
+        cols = [c["name"] for c in base]
+        rows = self._spread_rows(src["id"], cols)
+        halves = [timeparse.timestamp_half([r[i] for r in rows], c) for i, c in enumerate(cols)]
+        if any(c["type"] == "datetime" and h is None for c, h in zip(base, halves)):
+            return None
+        for i, h in enumerate(halves):
+            got = self._pair_date_time(cols, rows, cols[i]) if h == "date" else None
+            if got:
+                op = timeparse.OPERATIONS["date_time"]
+                params = {"other_column": got["other_column"], "date_order": got["date_order"]}
+                j = cols.index(got["other_column"])
+                return {"column": cols[i], "other_column": got["other_column"], "op_id": op["id"],
+                        "label": op["label"], "confidence": got["confidence"], "params": params,
+                        "preview": self._read_multi(op, [(r[i], r[j]) for r in rows[:5]], params, {})[0]}
+        return None
+
     def detect_source_suggestions(self, source_id: int, min_confidence: float = 0.9,
                                   custom_formats: list[dict] | None = None) -> list[dict]:
         """Columns that look like timestamps the app can't already read —
         the basis for the post-import "this looks like a Unix epoch, want a
         datetime column?" hint. Columns already typed `datetime` at ingest
         are skipped: those already sort and filter correctly, so converting
-        them would just duplicate data."""
+        them would just duplicate data. Then the date column and the time
+        column that together make one (_suggest_import_pair)."""
         src = self._source_lite(source_id)
         if src.get("is_merge"):
             # The hint follows an import, and a merge is never imported —
@@ -11787,7 +11885,8 @@ class Store:
             # its own to sample.
             return []
         # Nothing to suggest for a column the analyst has already converted.
-        converted = {d["input_column"].lower() for d in self.list_derived_columns(source_id)}
+        defs = self.list_derived_columns(source_id)
+        converted = {d["input_column"].lower() for d in defs}
         cols = self._base_cols(src)
         # Nor for the stamp a reader kept "as logged" beside the datetime it
         # already made of it (a secure log's, esxi_logs', IIS NCSA's): the
@@ -11812,6 +11911,9 @@ class Store:
                     "preview": self._preview_rows(samples[:5], best["op_id"], best["params"]),
                     **({"format_id": best["format_id"]} if "format_id" in best else {}),
                 })
+        pair = self._suggest_import_pair(src, defs)
+        if pair:
+            out.append(pair)
         return out
 
     def _preview_state(self, op_id: str, params: dict) -> dict:
@@ -11898,20 +12000,34 @@ class Store:
                 op["prepare"](self, params, state)
             sel = ", ".join(self._input_ref(src, c, label=label or None) for c in inputs)
             with self._reader() as ro:
+                # In rid order, for _sample_column's reason.
                 rows = ro.execute(
-                    f"SELECT {sel} FROM {self._from_clause(src)} LIMIT ?", (limit,),
+                    f"SELECT {sel} FROM {self._from_clause(src)} ORDER BY rid LIMIT ?",
+                    (max(limit, self.DETECT_SAMPLE),),
                 ).fetchall()
-            preview = [{"input": r[0], "output": timeparse.parse_multi_or_none(op, list(r), params, state)}
-                       for r in rows]
-            # A failure is a NULL from a row that HAD something to read —
-            # the same rule _count_parse_failures applies after the
-            # backfill, so the modal's verdict and the column's count agree.
-            failures = sum(1 for r, p in zip(rows, preview)
-                           if p["output"] is None and any(v is not None and str(v).strip() for v in r))
-            return {"preview": preview, "sampled": len(preview), "failures": failures,
+            results, failures = self._read_multi(op, rows, params, state)
+            return {"preview": results[:limit], "sampled": len(rows), "failures": failures,
                     "scope": "table"}
         return self._derived_preview_from(self._sample_column(src, column), op_id, params, limit,
                                           scope="table")
+
+    @staticmethod
+    def _read_multi(op: dict, rows: list, params: dict, state: dict) -> tuple[list[dict], int]:
+        """Sampled rows of a multi-input op as preview entries, and how
+        many of them failed. A failure is a NULL from a row that HAD
+        something to read: the rule _count_parse_failures applies after
+        the backfill, so the modal's verdict and the column's count agree.
+        An op that says so (preview_inputs) shows every value it read,
+        since the first alone doesn't explain the answer."""
+        out = []
+        failures = 0
+        for r in rows:
+            vals = list(r)
+            got = timeparse.parse_multi_or_none(op, vals, params, state)
+            failures += got is None and any(v is not None and str(v).strip() for v in vals)
+            out.append({"input": vals[0], "output": got,
+                        **({"inputs": vals} if op.get("preview_inputs") else {})})
+        return out, failures
 
     def _preview_multi_on_merge(self, merge_id: int, column: str, op_id: str, params: dict,
                                 limit: int) -> dict:
@@ -11942,12 +12058,13 @@ class Store:
         members = [m for m in self._resolve_members(merge_id)
                    if label is not None or any(self._find_column(m["src"], c) is not None for c in inputs)]
         per = max(1, limit // max(1, len(members)))
+        want = max(per, self.DETECT_SAMPLE // max(1, len(members)))
         # One prepare, then each member's own input types on top of it
         # (_multi_input_state), as each member's backfill will have them.
         prepared: dict = {"inputs": list(inputs)}
         if op.get("prepare"):
             op["prepare"](self, params, prepared)
-        rows: list = []
+        sampled = failures = 0
         preview: list = []
         with self._reader() as ro:
             for m in members:
@@ -11955,14 +12072,13 @@ class Store:
                 state = {**prepared, **self._multi_input_state(msrc, inputs)}
                 sel = ", ".join(self._input_ref(msrc, c, label=label) for c in inputs)
                 got = ro.execute(
-                    f"SELECT {sel} FROM {self._from_clause(msrc)} ORDER BY rid LIMIT ?", (per,),
+                    f"SELECT {sel} FROM {self._from_clause(msrc)} ORDER BY rid LIMIT ?", (want,),
                 ).fetchall()
-                rows.extend(got)
-                preview.extend({"input": r[0], "output": timeparse.parse_multi_or_none(op, list(r), params, state)}
-                               for r in got)
-        failures = sum(1 for r, p in zip(rows, preview)
-                       if p["output"] is None and any(v is not None and str(v).strip() for v in r))
-        return {"preview": preview, "sampled": len(preview), "failures": failures, "scope": "table"}
+                results, bad = self._read_multi(op, got, params, state)
+                preview.extend(results[:per])
+                sampled += len(got)
+                failures += bad
+        return {"preview": preview, "sampled": sampled, "failures": failures, "scope": "table"}
 
     def _derived_preview_from(self, samples: list, op_id: str, params: dict, limit: int,
                               scope: str) -> dict:

@@ -3,9 +3,9 @@
 A derived column is a new column Winnow computes from one that is already
 in the table: a sortable time from a Unix epoch or a FILETIME, a field
 lifted out of a JSON or XML document, a piece of a value cut out with a
-regex, a URL-encoded request or a base64 command decoded, the first
-non-empty of three user-name columns, or a value looked up in another
-table. The original column is never changed, and neither is the evidence
+regex, a URL-encoded request or a base64 command decoded, a date and a
+time from two columns made into one timestamp, the first non-empty of
+three user-name columns, or a value looked up in another table. The original column is never changed, and neither is the evidence
 file. Once built, a derived column sorts, filters, groups and exports like
 any other.
 
@@ -85,7 +85,7 @@ Things to know before you rely on one:
 | A column header | Right-click the header → **Derive a column from this…** |
 | The table menu | Press `C` (that is Shift+C), or right-click the table's tab and choose **Columns…**, then **Show, hide & order** → **Add derived column…** |
 | The detail pane | Right-click a field inside a JSON or XML document → **Add as a column** |
-| After an import | When a column looks like a timestamp Winnow can't already read, a notice says so; click **Add datetime column** |
+| After an import | When a column looks like a timestamp Winnow can't already read, a notice says so; click **Add datetime column**. When the table has a date in one column and the time in another, the notice offers **Combine into a timestamp** (see [A date and a time in two columns](#a-date-and-a-time-in-two-columns)) |
 | A whole document | Right-click the header → **Flatten JSON/XML into columns…**, or right-click a document node in the detail pane → **Flatten this document into columns…** |
 
 **Add as a column** in the detail pane adds the column straight away with
@@ -115,7 +115,7 @@ while you try different options.
    own settings, if any (required ones are marked `*`). When there are
    more settings than fit, the box scrolls and its bottom edge is shaded.
 4. **New column name** — prefilled as `Column (parsed)`, `Column
-   (extract)`, `Column (decoded)`, `Column elapsed` and so on. A name the table already has, in
+   (extract)`, `Column (decoded)`, `Column elapsed`, `Date + Time` and so on. A name the table already has, in
    any capitalisation, is refused.
 5. Check the **Preview**, then click **Add column**.
 
@@ -157,10 +157,12 @@ to put it back. Pins stay in this browser, for every case, like the tags
 pinned to the row menu.
 
 The preview shows up to ten real values and what each becomes; a value
-that won't convert shows *can't parse*. The verdict under it counts the
-failures in a sample of up to 200 values. **This view** samples the rows
-your current filters leave and **Whole table** samples from the top of the
-table; the dialog starts on **This view** when you have filtered.
+that won't convert shows *can't parse*. **Date and time columns** and
+**Combine columns** show every value they read, as in
+`05/03/2026 + 13:22:01 → 2026-03-05 13:22:01`. The verdict under it counts
+the failures in a sample of up to 200 values. **This view** samples the
+rows your current filters leave and **Whole table** samples from the top of
+the table; the dialog starts on **This view** when you have filtered.
 Operations that read several columns at once (Combine, Compare) always
 preview against the whole table, and the dialog says so.
 
@@ -250,6 +252,53 @@ The text formats, custom patterns, BSD syslog and Excel serial dates also take *
 offset**; Unix, FILETIME, WebKit, Mac and .NET values are UTC already and
 don't. With it set to `-05:00`, the ISO value `2024-01-05 13:22:01` becomes
 `2024-01-05 18:22:01`.
+
+### A date and a time in two columns
+
+Many logs keep the date in one column and the time of day in the next.
+**Date and time columns** (under **Combine** in the dialog's list) makes
+one timestamp of the two in one step:
+
+1. Right-click either column's header → **Derive a column from this…**.
+2. Winnow sees what the two columns are and says so under **Format**:
+   *“Date” holds dates and “Time” holds times of day.* Click **Combine
+   them into one timestamp**.
+3. Check the preview, then click **Add column**.
+
+If you pick **Date and time columns** from the list yourself, its settings
+start filled in the same way, or with **Combine with** on *Pick a column…*
+when no column looks like the other half. After an import, a notice offers
+the same thing when a table has such a pair and no complete timestamp of
+its own.
+
+| Setting | What it does |
+| --- | --- |
+| **Combine with** | The column holding the other half. The **Parse column** can be the date or the time; the order doesn't matter. With several pairs, Winnow picks the one named alike: `Created Time` for `Created Date` |
+| **Date order** | How a date written all in numbers with the year last is read. `auto` reads slashes month first, and dashes and dots day first, so `1/5/2024`, `5-1-2024` and `5.1.2024` are all January 5. `month first` and `day first` apply to all three. Dates with the year first or a month name don't need it |
+| **Source UTC offset** | As for the other timestamp formats, for a time with no zone of its own |
+
+Winnow sets **Date order** from dates across the whole table, so one
+`25/12/2024` anywhere it looks makes the column `day first`. When every day
+in the log is 12 or lower, nothing in the data says which number is the
+month, and it stays on `auto`: check the first dates in the preview.
+
+| Half | Accepts |
+| --- | --- |
+| Date | `2024-01-05`, `2024/1/5`, `1/5/2024`, `05.01.2024`, `01/05/24` (50–99 are 19xx, 00–49 are 20xx), `20240105`, `5-Jan-2024`, `Fri, January 5th, 2024`. A two-digit year with dashes (`24-01-05`) is read only once you choose a **Date order** |
+| Time | `13:22`, `13:22:01`, `1:22:01 PM`, a fraction after `.`, `,` or `:` (`13:22:01:123`), and `132201` or `92201` for 09:22:01. A zone after it is converted to UTC, as in the other formats |
+
+A spreadsheet or a database often gives a date column a midnight
+(`2024-01-05 00:00:00`) and a time column a day of its own (`1899-12-30
+13:22:01`, or 1900-01-01 or 1970-01-01). Winnow leaves both out, so those
+two make `2024-01-05 13:22:01`.
+
+Everything else is left empty and counted as unparsed rather than guessed
+at: a row with a date and no time, a date column that has times of its
+own, four digits such as `1322` (13:22 in one tool, 00:13:22 in another),
+or a zone such as `EST`. For a layout this doesn't read, join the two with
+**Combine columns** (see [Combining columns](#combining-columns)), then
+derive a timestamp from the result with a
+[custom pattern](#custom-patterns).
 
 ### Custom patterns
 
@@ -570,6 +619,8 @@ derive **Base64 decode** from that column.
 
 | Operation | What it does | Example |
 | --- | --- | --- |
+| **Date and time columns** | One timestamp from a date column and a time column (see [A date and a time in two columns](#a-date-and-a-time-in-two-columns)) | `Date` = `1/5/2024`, `Time` = `1:22:01 PM` → `2024-01-05 13:22:01` |
+| **Combine columns** | The **Parse column**, then each column under **Then add**, in order, as one piece of text with the **Separator** between them. The separator is used exactly as you type it: it starts as a space, and an empty box puts nothing between the values. **Skip empty cells** (on to start with) leaves a blank cell and its separator out; turn it off to keep every column's place. All blank stays blank | `Domain` = `CORP`, `User` = `jdoe`, separator `\` → `CORP\jdoe`; `Domain` blank → `jdoe` |
 | **First non-empty value** | The **Parse column**, then each column under **Then try**, in order; the first that isn't blank wins. All blank stays blank. When every column is a datetime column, the first time wins and the result is a datetime column, whatever format each column stores its times in (see [What a derived column is](#what-a-derived-column-is)). On a merged table the columns can each be in different tables (see [Derived columns on merged tables](#derived-columns-on-merged-tables)) | `SubjectUserName` blank, then `TargetUserName` = `alice` → `alice`; `TimeCreated` blank, then `Timestamp` = `1/5/2024 1:25:21 PM` → `2024-01-05 13:25:21` |
 | **Row as JSON** | The **Parse column** plus the listed **Columns** as one compact JSON object per row, for pasting into a ticket or a note. Every other column starts listed; remove what you don't want. **Skip empty cells** leaves blanks out. On a merged table the list includes the **From table** column, so each object can say which table its row came from | `{"Host":"WS01","EventId":4624,"Code":"007"}` |
 

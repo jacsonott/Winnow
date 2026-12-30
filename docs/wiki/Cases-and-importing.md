@@ -1438,7 +1438,9 @@ New tables join the tab strip without moving you; turn on
 **Settings → Imports → Open new tables when an import finishes** to jump to
 the first table of each batch. A column that looks like an encoded timestamp
 brings a toast offering **Add datetime column**
-([Derived columns](Derived-columns.md)), except a `Timestamp (as logged)`
+([Derived columns](Derived-columns.md)), and a date column with its time
+in another column brings one offering **Combine into a timestamp**
+([A date and a time in two columns](Derived-columns.md#a-date-and-a-time-in-two-columns)), except a `Timestamp (as logged)`
 column beside a timestamp the reader already worked out, and each new table is scanned
 against the case's watchlist
 ([Timeline, Search all and the Watchlist](Timeline-search-and-watchlist.md)).

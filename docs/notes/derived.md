@@ -926,3 +926,48 @@ see [docs/notes/README.md](README.md) for the whole set.
   written for 2026-03-14 13:22:01.482391: a day above 12, an afternoon
   hour, and month/minute/second all different, so what each letter
   means is visible in one value.
+- **A date and a time in two columns are read as two halves, never joined
+  and parsed as text** (`date_time` in timeparse.py: `read_date`,
+  `read_clock`, `_parse_date_time`). Joining was the obvious shape, since
+  every format above would come free, and it is wrong on the commonest
+  data: a spreadsheet's date column is `2024-01-05 00:00:00` and its time
+  column `1899-12-30 13:22:01`, so the joined text begins with a complete
+  timestamp and every prefix-matching parser reads midnight; and `2024-01-05`
+  beside `01:22:01 PM` reads as ISO, whose parser has no AM/PM, twelve hours
+  early. So a midnight after a date is dropped, a day-zero date before a
+  time (`_NO_DATE`) is dropped, and anything else that is more than its
+  half makes the row NULL. The two shapes cannot overlap (a clock has a
+  colon or is five or six bare digits; a date has neither once its
+  midnight is off), which is what lets the op take its columns in either
+  order. Loosen one and check the other: a clock written with dots
+  (`13.22.01`) is a dotted date with a two-digit year.
+- **`date_time` is family "combine" with derived_kind "datetime".** The
+  kind is what makes it a timestamp column everywhere (`_writes_timestamps`,
+  the subsecond look, the header menu's formats); the family is what keeps
+  it an entry of its own, because `isTimestampOp` in derived.js takes a
+  datetime op of the datetime family for one of Parse a timestamp's
+  formats, and those read one column.
+- **The offer is made from rows spread over the table, not its head**
+  (`_spread_rows`, `suggest_date_time`). Whether `05/01/2024` is January
+  or May is only said by a row with a 13 or more in it, and the first few
+  hundred lines of a log are often one day. 100 rows by rid: seeks, so the
+  table's size doesn't matter. `timestamp_half` decides what a column
+  holds; bare digits count as times only under a name that says time,
+  because 100000, 100001, … is a record number that is valid HHMMSS for a
+  while. The partner is the column whose name differs only in the
+  date/time word, then the nearest. The import notice
+  (`_suggest_import_pair`) stays quiet when the table has a complete
+  timestamp: the IIS and key=value readers join the halves themselves and
+  keep both beside the result.
+- **A multi-input preview judges up to `DETECT_SAMPLE` rows and shows
+  ten** (`_read_multi`). It used to read only the ten it showed, so
+  "All 10 sampled values parse" was the verdict on a date order that
+  failed on row 50. An op with `preview_inputs` sends every value it read
+  (`inputs` on each row) and the dialog shows them all: the date alone
+  beside a timestamp doesn't say where the time came from.
+- **A `verbatim` text param is kept exactly as typed, and empty is a
+  value** (`validate_params`, Combine columns' separator). Everything else
+  is stripped and blank means missing, so a separator of one space came
+  back as "not given" and `", "` as `","`. buildParams honors the flag
+  too: an emptied box stays empty when the settings redraw, instead of the
+  default coming back.

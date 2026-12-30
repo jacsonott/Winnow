@@ -133,14 +133,15 @@ Notes and dashboards.
   untouched, and folder import takes a whole KAPE output in one go.
 - **Real datetime columns** — derive a sortable column from Unix epochs,
   FILETIME, WebKit, Mac absolute, .NET ticks, Excel serials, ISO 8601,
-  RFC 2822, Apache and US-style dates, or year-less syslog. The original
-  column is never touched.
+  RFC 2822, Apache and US-style dates, or year-less syslog, or from a date
+  in one column and the time in another. The original column is never
+  touched.
 - **Nested JSON and XML** — right-click a node in the detail pane to make
   it a column, or flatten a whole document at once. In event XML,
   `Data[@Name='LogonType']` picks a field by name, so the column means the
   same thing whatever the event ID.
-- **More derived columns** — a regex capture, the first non-empty of
-  several columns, the time between two columns, or a value looked up in
+- **More derived columns** — a regex capture, several columns joined into
+  one, the first non-empty of several columns, the time between two columns, or a value looked up in
   another table, VLOOKUP-style.
 - **Grouping** — drag a header into the Group by strip; nest levels, group
   by tag, tag a whole group without expanding it.

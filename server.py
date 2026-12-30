@@ -6070,6 +6070,16 @@ def api_derived_detect(body: DerivedProbe):
         raise HTTPException(404, str(e))
 
 
+@app.post("/api/derived/date_time")
+def api_derived_date_time(body: DerivedProbe):
+    """When the column holds only dates or only times of day: the column
+    with the other half, or null. What the dialog offers to combine."""
+    try:
+        return store().suggest_date_time(body.source_id, body.column)
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+
+
 @app.get("/api/derived/suggestions")
 def api_derived_suggestions(source_id: int):
     try:

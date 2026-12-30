@@ -297,6 +297,16 @@ including what it refuses. `tests/ui/test_coalesce_timestamp_shapes_ui.py`
 asserts the symptom in the grid: each row of the coalesced column shows
 the text its own table's column shows, and sorting by it puts the US row
 between the two ISO ones.
+`test_derived_date_time.py` covers a date and a time in two columns made
+into one timestamp, and columns joined as text. Its load-bearing tests are
+the values that joining as text would read wrong (a spreadsheet's midnight
+and its 1899), each row that must be NULL rather than guessed at, every
+pair read the same from either column, and the date order found from a
+day above 12 that is only in the last tenth of the table. Then the column
+on a table and on a merge, the preview's sample, which column is offered,
+and an import notice that stays quiet when the table has a timestamp.
+`tests/ui/test_derived_date_time_ui.py` holds the number of steps: the
+dialog opened on either column, one click, every setting filled in.
 `test_merge_partial_derived.py` is the report that derived columns were
 missing from a merge: a column derived on only some of a merge's tables,
 with the FIRST member lacking it so nothing leans on members[0], run

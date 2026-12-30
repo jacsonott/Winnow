@@ -218,7 +218,9 @@ def test_a_multi_column_operation_reports_the_scope_it_actually_used(store, writ
 
     pair = store.preview_derived(sid, "End", "duration_delta", {"other_column": "Start"},
                                  view_id=view["view_id"])
-    # Every row of the view is unreadable; these numbers are the table's
-    # head, which is why the label must not say "in this view".
+    # Every row of the view is unreadable; these numbers are the table's,
+    # which is why the label must not say "in this view".
     assert pair["scope"] == "table", pair
-    assert pair["failures"] == 0, pair
+    assert (pair["failures"], pair["sampled"]) == (10, 20), pair
+    # The verdict is about every row read; only the first few are shown.
+    assert len(pair["preview"]) == 10, pair
