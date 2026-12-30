@@ -827,7 +827,27 @@ see [docs/notes/README.md](README.md) for the whole set.
   400 (server-side os.path is what makes pasted Windows paths and
   files past the listing cap work), and caps both lists at
   `BROWSE_LIST_CAP`, returned in the response so the truncation notice
-  can't lie. Plugin-format items route per transport: path →
+  can't lie. **"Paste a list of paths…"** (`openPathListModal`) is the
+  second door to the same transport, for files a list already names: the
+  text goes to `POST /api/ingest/paths/check` (`winnow/pathlist.py`,
+  loopback-gated as files=true is) on each edit, and what it finds goes
+  through `queuePaths` like a browsed pick. The server reads the lines
+  because only it can: `os.path` decides what is a full path, and a line
+  is tried as written before its quotes or trailing space come off, since
+  both can be part of a name on Linux. A relative path is refused rather
+  than resolved, because the folder it would resolve against is wherever
+  Winnow was started, which the analyst can't see. A line that can't be
+  added is shown first with its reason and stays in the box
+  (`S.pathListText`) after the rest are queued: a file quietly missing
+  from an import is the failure to avoid here. A list can hold more files
+  than a folder listing (`PATH_LIST_CAP`, 5,000, against
+  `BROWSE_LIST_CAP`), so `queuePaths` asks `/api/ingest/recognise` in
+  batches; one request over its cap is a 400 that reads as "no answer",
+  and every key=value and multi-line log in the list would come in as
+  raw text. The same question reads up to 256 KB of a log (the multi-line
+  probe), about 20 ms each, so the dialog says "Adding…" for as long as a
+  long list takes and doesn't reopen itself if it was closed meanwhile.
+  Plugin-format items route per transport: path →
   `/api/ingest/plugin/path`, browser file → `/api/ingest/plugin/upload`
   (jobs/upload knows csv/json/sqlite only) — and both are *synchronous*
   ingests with no job record, so the import loop counts them and calls
