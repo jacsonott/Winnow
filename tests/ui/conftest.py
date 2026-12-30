@@ -31,6 +31,7 @@ from urllib.parse import urlparse
 
 import pytest
 
+from chromium_args import LAUNCH_ARGS
 from spawn import ServerLog, spawn_server
 
 REQUIRE_BROWSER = os.environ.get("WINNOW_UI_REQUIRE_BROWSER") == "1"
@@ -53,7 +54,7 @@ else:
 def browser():
     with sync_playwright() as p:
         try:
-            b = p.chromium.launch()
+            b = p.chromium.launch(args=LAUNCH_ARGS)
         except Exception as e:  # no browser binary installed
             msg = f"chromium unavailable ({e}); run `playwright install chromium`"
             if REQUIRE_BROWSER:
@@ -75,7 +76,7 @@ def scrollbar_browser(browser):
         with own_page(browser=scrollbar_browser) as pg:
             ...
     """
-    b = browser.browser_type.launch(ignore_default_args=["--hide-scrollbars"])
+    b = browser.browser_type.launch(args=LAUNCH_ARGS, ignore_default_args=["--hide-scrollbars"])
     yield b
     b.close()
 
@@ -373,8 +374,14 @@ class OwnPage:
 
     With WINNOW_UI_TRACE_DIR set, the context records a Playwright trace
     and keeps it, at close, if a test failed while it was open or the
-    `with` block raised. One that fails only after its block has closed
-    the context loses the trace: assert inside the block."""
+    `with` block raised, or the page never opened. One that fails only
+    after its block has closed the context loses the trace: assert inside
+    the block.
+
+    A page that doesn't open also prints the requests that failed while it
+    tried, into the report's captured output. Any one of the app's modules
+    failing to load leaves the page blank, and "timed out waiting for .row"
+    says nothing about which, or why."""
 
     def __init__(self, browser, base, *, seed=FIRST_RUN_INIT, init="", viewport=(1500, 900),
                  route=None, goto=True, wait_until="networkidle", ready=".row",
@@ -385,10 +392,12 @@ class OwnPage:
         self.ready, self.ready_timeout = ready, ready_timeout
         self.context = context
         self.errors: list[str] = []
+        self.failed_requests: list[str] = []
 
     def extra_page(self):
         pg = self.ctx.new_page()
         pg.on("pageerror", lambda e: self.errors.append(str(e)))
+        pg.on("requestfailed", lambda r: self.failed_requests.append(f"{r.url}: {r.failure}"))
         return pg
 
     def __enter__(self):
@@ -397,6 +406,17 @@ class OwnPage:
         if TRACE_DIR:
             self.failed_at_open = _failed_phases
             self.ctx.tracing.start(screenshots=True, snapshots=True, sources=True)
+        try:
+            self._open()
+        except BaseException as e:
+            # Python calls no __exit__ for a `with` whose __enter__ raised.
+            for line in [*self.failed_requests, *self.errors]:
+                print("while opening the page:", line)
+            self.__exit__(type(e))
+            raise
+        return self.page
+
+    def _open(self):
         if self.script:
             self.ctx.add_init_script(self.script)
         if self.route:
@@ -406,7 +426,6 @@ class OwnPage:
             self.page.goto(self.base, wait_until=self.wait_until)
             if self.ready:
                 self.page.wait_for_selector(self.ready, timeout=self.ready_timeout)
-        return self.page
 
     def __exit__(self, kind, *_):
         if TRACE_DIR:
